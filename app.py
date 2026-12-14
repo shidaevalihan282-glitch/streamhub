@@ -203,6 +203,41 @@ def tx():
         _checkin(c, p, broken)
 
 
+# ---------- ПР9: представления (VIEW) ----------
+# 1. Лента донатов: донат + кто задонатил + эфир + стример. Соединение четырёх таблиц спрятано в представлении.
+V_DONATION_FEED = """
+CREATE OR REPLACE VIEW v_donation_feed AS
+SELECT d.id, d.created_at, d.amount, d.message,
+       v.id  AS viewer_id,   v.username  AS donor,
+       s.id  AS stream_id,   s.title     AS stream_title,
+       st.id AS streamer_id, st.nickname AS streamer
+FROM donations d
+JOIN viewers   v  ON v.id  = d.viewer_id
+JOIN streams   s  ON s.id  = d.stream_id
+JOIN streamers st ON st.id = s.streamer_id"""
+
+# 2. Настройки канала: одна таблица streamers без пароля и ключа потока. Через неё можно делать UPDATE.
+V_CHANNEL_SETTINGS = """
+CREATE OR REPLACE VIEW v_channel_settings AS
+SELECT id, nickname, bio, slow_mode, followers_only
+FROM streamers"""
+
+# 3. Статистика категорий с сохранённым результатом: считается при REFRESH, а читается мгновенно.
+MV_CATEGORY_STATS = """
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv_category_stats AS
+SELECT c.id AS category_id, c.name AS category,
+       COUNT(s.id)                       AS streams,
+       COUNT(DISTINCT s.streamer_id)     AS streamers,
+       COALESCE(SUM(s.views), 0)         AS views,
+       COALESCE(MAX(s.peak_viewers), 0)  AS best_peak,
+       COALESCE((SELECT SUM(d.amount) FROM donations d JOIN streams s2 ON s2.id = d.stream_id
+                  WHERE s2.category_id = c.id), 0) AS donations,
+       clock_timestamp() AS refreshed_at
+FROM categories c
+LEFT JOIN streams s ON s.category_id = c.id
+GROUP BY c.id, c.name"""
+
+
 def migrate(sql):
     """Миграция, которая не должна ронять запуск сайта: ошибку пишем в журнал и идём дальше."""
     try:
@@ -357,6 +392,11 @@ def setup():
         migrate(sql)
     migrate("DELETE FROM watchers WHERE seen_at < NOW() - INTERVAL '1 day'")
     migrate("DELETE FROM notifications WHERE created_at < NOW() - INTERVAL '30 days'")
+    # ПР9: представления. Сайт читает их как таблицы, а запрос с соединением хранится в базе один раз
+    migrate(V_DONATION_FEED)
+    migrate(V_CHANNEL_SETTINGS)
+    migrate(MV_CATEGORY_STATS)
+    migrate("CREATE UNIQUE INDEX IF NOT EXISTS mv_category_stats_id ON mv_category_stats (category_id)")
     q("""INSERT INTO categories (name) VALUES
             ('Just Chatting'), ('CS2'), ('Minecraft'), ('Dota 2'),
             ('Музыка'), ('Программирование'), ('Valorant'), ('Fortnite'), ('GTA V'),
@@ -632,9 +672,10 @@ def channel_videos(name):
 @app.route("/u/<name>/about")
 def channel_about(name):
     st, following, live = channel_data(name)
-    top = q("""SELECT v.username, SUM(d.amount) AS total
-               FROM donations d JOIN streams s ON s.id = d.stream_id JOIN viewers v ON v.id = d.viewer_id
-               WHERE s.streamer_id = %s GROUP BY v.id, v.username ORDER BY total DESC LIMIT 5""", (st["id"],))
+    # ПР9: топ донатеров берётся из представления v_donation_feed (соединение таблиц внутри него)
+    top = q("""SELECT donor AS username, SUM(amount) AS total
+               FROM v_donation_feed
+               WHERE streamer_id = %s GROUP BY viewer_id, donor ORDER BY total DESC LIMIT 5""", (st["id"],))
     return render_template("channel.html", tab="about", st=st, following=following, live=live, past=[], top=top)
 
 
@@ -969,14 +1010,14 @@ def chat_command(s, role, text):
         if cmd == "/slow":
             sec = int(args[0]) if args and args[0].isdigit() else 30
             sec = min(max(sec, 1), 120)
-        q("UPDATE streamers SET slow_mode = %s WHERE id = %s", (sec, stid))
+        q("UPDATE v_channel_settings SET slow_mode = %s WHERE id = %s", (sec, stid))
         return ok(T("Медленный режим: {sec} сек.", sec=sec) if sec else T("Медленный режим выключен."))
     if cmd in ("/followers", "/followersoff"):
         mins = None
         if cmd == "/followers":
             mins = int(args[0]) if args and args[0].isdigit() else 0
             mins = min(mins, 129600)
-        q("UPDATE streamers SET followers_only = %s WHERE id = %s", (mins, stid))
+        q("UPDATE v_channel_settings SET followers_only = %s WHERE id = %s", (mins, stid))
         return ok(T("Чат только для подписчиков.") if mins is not None else T("Чат открыт для всех."))
     return no(T("Неизвестная команда. Напиши /help"))
 
@@ -1386,10 +1427,9 @@ def studio():
                             COALESCE(s.views, 0) AS views
                      FROM streams s JOIN categories c ON c.id = s.category_id
                      WHERE s.streamer_id = %s ORDER BY s.started_at DESC LIMIT 30""", (u["id"],)),
-        dons=q("""SELECT v.username, d.amount, d.message, s.title, d.created_at
-                  FROM donations d JOIN streams s ON s.id = d.stream_id
-                  JOIN viewers v ON v.id = d.viewer_id
-                  WHERE s.streamer_id = %s ORDER BY d.created_at DESC LIMIT 15""", (u["id"],)),
+        dons=q("""SELECT donor AS username, amount, message, stream_title AS title, created_at
+                  FROM v_donation_feed
+                  WHERE streamer_id = %s ORDER BY created_at DESC LIMIT 15""", (u["id"],)),
         fol=q("""SELECT v.username, f.followed_at FROM follows f JOIN viewers v ON v.id = f.viewer_id
                  WHERE f.streamer_id = %s ORDER BY f.followed_at DESC LIMIT 50""", (u["id"],)),
         stats=q("""SELECT (SELECT COUNT(*) FROM streams WHERE streamer_id = %(i)s) AS streams,
@@ -1550,7 +1590,8 @@ def studio_chat():
         slow = 0
     fo = request.form.get("fo", "off")
     fo_val = int(fo) if fo.isdigit() and int(fo) in (0, 10, 60, 1440, 10080) else None
-    q("UPDATE streamers SET slow_mode = %s, followers_only = %s WHERE id = %s", (slow, fo_val, u["id"]))
+    # ПР9: изменение данных через представление по одной таблице (в нём нет пароля и ключа потока)
+    q("UPDATE v_channel_settings SET slow_mode = %s, followers_only = %s WHERE id = %s", (slow, fo_val, u["id"]))
     flash(T("Настройки чата сохранены"), "ok")
     return redirect(url_for("studio"))
 
@@ -1675,7 +1716,7 @@ def settings_bio():
     a = account()
     if not a:
         return redirect(url_for("login"))
-    q("UPDATE streamers SET bio = %s WHERE id = %s", (request.form.get("bio", "").strip()[:500] or None, a["sid"]))
+    q("UPDATE v_channel_settings SET bio = %s WHERE id = %s", (request.form.get("bio", "").strip()[:500] or None, a["sid"]))
     flash(T("Описание канала сохранено"), "ok")
     return redirect(url_for("settings"))
 
@@ -1840,7 +1881,20 @@ def admin():
     fb = q("""SELECT f.rating, f.text, f.created_at, v.username FROM feedback f
               LEFT JOIN viewers v ON v.id = f.viewer_id ORDER BY f.id DESC LIMIT 50""")
     counts = {r["status"]: r["n"] for r in q("SELECT status, COUNT(*) AS n FROM reports GROUP BY status")}
-    return render_template("admin.html", rows=rows, fb=fb, st=st, counts=counts)
+    # ПР9: материализованное представление читается мгновенно, данные на момент последнего REFRESH
+    cstats = q("""SELECT category, streams, streamers, views, best_peak, donations, refreshed_at
+                  FROM mv_category_stats ORDER BY views DESC, streams DESC, category""")
+    return render_template("admin.html", rows=rows, fb=fb, st=st, counts=counts, cstats=cstats)
+
+
+@app.post("/admin/refresh-stats")
+def admin_refresh_stats():
+    if not is_admin():
+        abort(404)
+    # CONCURRENTLY: пока идёт пересчёт, сайт продолжает читать старый результат (нужен уникальный индекс)
+    q("REFRESH MATERIALIZED VIEW CONCURRENTLY mv_category_stats")
+    flash(T("Статистика категорий обновлена"), "ok")
+    return redirect(url_for("admin") + "#cstats")
 
 
 @app.post("/admin/report/<int:rid>/<act>")
@@ -2847,6 +2901,10 @@ ADMIN = r"""{% extends "base.html" %}{% block title %}{{ _('Админка - Str
     <td>{{ _(REASONS[r.reason]) }}</td><td>{{ r.details or '' }}</td>
     <td>{% if r.status == 'new' %}<div class="acts"><form method="post" action="/admin/report/{{ r.id }}/resolved"><button class="btn">{{ _('Решена') }}</button></form><form method="post" action="/admin/report/{{ r.id }}/rejected"><button class="btn ghost">{{ _('Отклонить') }}</button></form></div>{% endif %}</td></tr>
   {% else %}<tr><td colspan="6" class="muted">{{ _('Жалоб нет.') }}</td></tr>{% endfor %}</table></div>
+<div class="panel" id="cstats"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h2 style="margin:0">{{ _('Статистика категорий') }}</h2>
+  <form method="post" action="/admin/refresh-stats" style="display:flex;gap:10px;align-items:center"><span class="muted">{{ _('Данные на') }} {{ cstats[0].refreshed_at|dt('%d.%m.%Y %H:%M:%S') if cstats else '-' }}</span><button class="btn ghost">{{ _('Обновить') }}</button></form></div>
+  <table style="margin-top:8px"><tr><th>{{ _('Категория') }}</th><th>{{ _('Эфиров') }}</th><th>{{ _('Стримеров') }}</th><th>{{ _('Просмотров') }}</th><th>{{ _('Лучший пик') }}</th><th>{{ _('Донаты, ₸') }}</th></tr>
+  {% for c in cstats %}<tr><td>{{ _(c.category) }}</td><td>{{ c.streams }}</td><td>{{ c.streamers }}</td><td>{{ c.views }}</td><td>{{ c.best_peak }}</td><td>{{ c.donations|money }}</td></tr>{% endfor %}</table></div>
 <div class="panel"><h2>{{ _('Отзывы') }}</h2>
   {% for f in fb %}<div style="border-bottom:1px solid var(--line);padding:8px 0"><b>{{ f.username or '—' }}</b> {% if f.rating %}<span style="color:#f5c518">{{ '★' * f.rating }}</span>{% endif %} <span class="muted">{{ f.created_at|dt('%d.%m.%Y %H:%M') }}</span><p style="margin:4px 0 0;white-space:pre-wrap">{{ f.text }}</p></div>
   {% else %}<p class="muted" style="margin:0">{{ _('Отзывов пока нет.') }}</p>{% endfor %}</div>

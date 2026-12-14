@@ -1,0 +1,42 @@
+logLevel: info
+api: no
+metrics: no
+pprof: no
+# запись эфиров отдаётся сайту через локальный сервер воспроизведения (наружу не торчит)
+playback: yes
+playbackAddress: 127.0.0.1:9996
+rtsp: no
+srt: no
+
+# OBS вещает сюда: rtmp://streamonetaphub.com
+rtmp: yes
+rtmpAddress: :1935
+
+# HLS и WebRTC доступны только сайту (через /hls/ и /whep/), наружу не торчат
+hls: yes
+hlsAddress: 127.0.0.1:8888
+webrtc: yes
+webrtcAddress: 127.0.0.1:8889
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: :8189
+webrtcAdditionalHosts: [streamonetaphub.com]
+
+# публиковать можно только с ключом из студии, смотреть можно всем
+authMethod: http
+authHTTPAddress: http://127.0.0.1:8000/mtx-auth
+authHTTPExclude:
+  - action: read
+  - action: playback
+  - action: api
+  - action: metrics
+  - action: pprof
+
+paths:
+  # пишем на диск только исходный поток стримера (не копию со звуком opus), хранить 3 дня
+  "~^streamer_[0-9]+$":
+    record: yes
+    recordFormat: fmp4
+    recordPath: /opt/mediamtx/recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+    recordSegmentDuration: 1h
+    recordDeleteAfter: 72h
+  all_others:

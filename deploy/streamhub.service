@@ -1,0 +1,15 @@
+[Unit]
+Description=StreamHub (gunicorn)
+After=network.target postgresql.service
+
+[Service]
+User=www-data
+WorkingDirectory=/opt/streamhub
+EnvironmentFile=/etc/streamhub.env
+# создаёт недостающие таблицы и колонки до старта воркеров
+ExecStartPre=/opt/streamhub/venv/bin/python -c "import app; app.setup()"
+ExecStart=/opt/streamhub/venv/bin/gunicorn -w 2 --threads 8 -b 127.0.0.1:8000 --timeout 60 app:app
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

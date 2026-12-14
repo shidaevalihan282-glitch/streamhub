@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<title>Шидаев_Алихан_09-12-2026</title>
+<style>
+@page { size: A4; margin: 14mm 14mm 16mm; }
+body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.5pt; color: #111; line-height: 1.38; margin: 0; }
+h1 { font-size: 17pt; margin: 0 0 2px; }
+.sub { color: #444; font-size: 9.5pt; margin-bottom: 10px; }
+h2 { font-size: 13pt; color: #1f3a68; margin: 14px 0 6px; border-bottom: 1px solid #d5dbe5; padding-bottom: 2px; }
+table.t { border-collapse: collapse; width: 100%; font-size: 9.5pt; }
+table.t th, table.t td { border: 1px solid #c8ced8; padding: 3px 7px; text-align: left; vertical-align: top; }
+table.t th { background: #eef1f6; }
+.code { background: #1e1f22; color: #d6d6d6; border-radius: 5px; font: 8.6pt/1.35 Consolas, monospace; margin: 6px 0; overflow: hidden; break-inside: avoid; }
+.code .hd { background: #2b2d30; color: #9aa0a6; font: 8pt Consolas, monospace; padding: 4px 10px; }
+.code pre { margin: 0; padding: 7px 10px; white-space: pre; } .code pre.r { font-size: 7.9pt; }
+.k { color: #6fa8ff; } .s { color: #8fd18f; } .c { color: #7f8790; }
+img { width: 100%; border: 1px solid #c8ced8; border-radius: 4px; }
+.cap { font-size: 8.8pt; color: #555; margin: 2px 0 8px; }
+.two { display: flex; gap: 10px; } .two > div { flex: 1; min-width: 0; }
+.avoid { break-inside: avoid; }
+p { margin: 5px 0; }
+</style></head><body>
+
+<h1>ПМ01: Практическая работа №6. Написание запросов с объединением таблиц</h1>
+<div class="sub">Шидаев Алихан, группа ПО2506 · Проект StreamHub — стриминговая платформа (PostgreSQL, Flask), сайт streamonetaphub.com</div>
+
+<h2>1. Что изменилось в проекте</h2>
+<table class="t">
+<tr><th>Изменение после отчёта №5</th><th style="width:70px">Статус</th></tr>
+<tr><td>Новая страница студии «Статистика по эфирам» (<b>/studio/stats</b>): один запрос соединяет 4 таблицы — streams, categories, donations, viewers</td><td>готово</td></tr>
+<tr><td>Фильтры на странице: категория, минимальная сумма доната, галочка «Показывать эфиры без донатов» (переключает LEFT JOIN / INNER JOIN)</td><td>готово</td></tr>
+<tr><td>Кнопка «Статистика по эфирам» в шапке Студии; итоги над таблицей: число эфиров, число и сумма донатов</td><td>готово</td></tr>
+<tr><td>Шаг из отчёта №5 «страница статистики стримера в студии» выполнен</td><td>готово</td></tr>
+</table>
+
+<h2>2. Какие таблицы соединяю и по каким ключам</h2>
+<table class="t">
+<tr><th>Соединение</th><th>Условие (ключи)</th><th>Тип связи</th><th>Вид JOIN</th></tr>
+<tr><td>streams → categories</td><td>categories.id (PK) = streams.category_id (FK)</td><td>1:M (у категории много эфиров)</td><td>INNER JOIN</td></tr>
+<tr><td>streams → donations</td><td>streams.id (PK) = donations.stream_id (FK)</td><td>1:M (у эфира много донатов)</td><td>LEFT JOIN / INNER JOIN</td></tr>
+<tr><td>donations → viewers</td><td>viewers.id (PK) = donations.viewer_id (FK)</td><td>1:M (зритель делает много донатов)</td><td>LEFT JOIN / INNER JOIN</td></tr>
+</table>
+<p>Ответ на вопрос стримера: «какие у меня были эфиры, в какой категории, сколько донатов собрал каждый и кто донатил». Раньше это лежало в трёх разных блоках студии; теперь — одна таблица.</p>
+
+<h2>3. Какой вид соединения и почему</h2>
+<p><b>categories — INNER JOIN.</b> У каждого эфира category_id NOT NULL и внешний ключ, поэтому пара в categories есть всегда; INNER здесь ничего не теряет.</p>
+<p><b>donations и viewers — LEFT JOIN по умолчанию.</b> Стримеру нужны <i>все</i> эфиры, даже без донатов: у alikhan 9 эфиров, но донат есть только у одного. С LEFT JOIN строки без пары остаются, у них d.id = NULL, поэтому COUNT(d.id) = 0, а COALESCE(SUM(d.amount), 0) даёт 0 вместо NULL. Если снять галочку, бэкенд ставит INNER JOIN — остаются только эфиры, у которых есть пара в donations: <b>9 строк → 1 строка</b>.</p>
+<p><b>Условие соединения и условие отбора.</b> Порог «учитывать донаты от N ₸» стоит в <b>ON</b>: <code>LEFT JOIN donations d ON d.stream_id = s.id AND d.amount &gt;= N</code> — он решает, какие донаты прикрепить к эфиру, но сам эфир не выбрасывает. Условия в <b>WHERE</b> (<code>s.streamer_id = …</code>, категория) отбирают строки уже после соединения. Проверка (запрос 3): порог 50 000 в ON оставляет 9 эфиров, тот же порог в WHERE — 1 эфир, потому что у эфиров без доната d.amount = NULL, и WHERE их отбрасывает, фактически превращая LEFT JOIN во INNER.</p>
+
+<h2>4. Запрос и результат</h2>
+<div class="code"><div class="hd">pr6_join.sql · база streaming_platform на сервере streamonetaphub.com · стример alikhan (id = 2)</div><pre><span class="k">SELECT</span> s.id, s.title, c.name <span class="k">AS</span> category, s.started_at, s.peak_viewers,
+       <span class="k">COUNT</span>(d.id) <span class="k">AS</span> donations, <span class="k">COALESCE</span>(<span class="k">SUM</span>(d.amount), 0) <span class="k">AS</span> total,
+       <span class="k">STRING_AGG</span>(<span class="k">DISTINCT</span> v.username, <span class="s">', '</span>) <span class="k">AS</span> donors
+<span class="k">FROM</span> streams s
+<span class="k">JOIN</span> categories c      <span class="k">ON</span> c.id = s.category_id
+<span class="k">LEFT JOIN</span> donations d  <span class="k">ON</span> d.stream_id = s.id <span class="k">AND</span> d.amount &gt;= 0   <span class="c">-- условие соединения</span>
+<span class="k">LEFT JOIN</span> viewers v    <span class="k">ON</span> v.id = d.viewer_id
+<span class="k">WHERE</span> s.streamer_id = 2                                          <span class="c">-- условие отбора</span>
+<span class="k">GROUP BY</span> s.id, c.name
+<span class="k">ORDER BY</span> s.started_at <span class="k">DESC</span>;</pre>
+<div class="hd">РЕЗУЛЬТАТ · 9 rows</div><pre class="r">  id   |      title       |   category   |     started_at      | peak | donations |   total   | donors
+-------+------------------+--------------+---------------------+------+-----------+-----------+--------
+ 50011 | .                | CS2          | 2026-12-07 15:05:23 |    1 |         0 |         0 |
+ 50010 | играем в премьер | Apex Legends | 2026-12-07 09:10:22 |    1 |         0 |         0 |
+ 50009 | играем в премьер | Apex Legends | 2026-12-07 09:10:19 |    1 |         0 |         0 |
+ 50008 | кс2              | CS2          | 2026-12-05 17:33:11 |    1 |         0 |         0 |
+     7 | faceit           | CS2          | 2026-12-05 14:17:12 |    3 |         0 |         0 |
+     6 | faceit           | CS2          | 2026-12-04 11:04:20 |    9 |         0 |         0 |
+     4 | фасик            | CS2          | 2026-12-04 09:53:52 |    7 |         0 |         0 |
+     3 | фасик            | CS2          | 2026-12-03 05:03:34 |    1 |         0 |         0 |
+     2 | strim            | CS2          | 2026-11-25 01:19:49 |   11 |         1 | 100000.00 | некита</pre></div>
+<div class="two avoid">
+<div class="code"><div class="hd">INNER JOIN (галочка снята) · 1 row</div><pre> id | title | category | donations |   total
+----+-------+----------+-----------+-----------
+  2 | strim | CS2      |         1 | 100000.00</pre></div>
+<div class="code"><div class="hd">Порог 50 000 в ON и в WHERE · 2 rows</div><pre> where_filter | rows
+--------------+------
+ в ON         |    9
+ в WHERE      |    1</pre></div>
+</div>
+
+<h2>5. Бэкенд: подключение к базе и где выполняется запрос</h2>
+<p>Бэкенд — Flask (app.py) с драйвером psycopg2. Параметры подключения берутся из переменных окружения (на сервере — файл /etc/streamhub.env), соединения хранятся в пуле ThreadedConnectionPool, чтобы не открывать новое подключение на каждый запрос. Функция <code>q()</code> берёт соединение из пула, выполняет SQL с параметрами (%(…)s — защита от SQL-инъекций) и возвращает строки как словари. Запрос выполняется в обработчике маршрута <b>/studio/stats</b>; вид JOIN выбирается только из двух фиксированных строк, данные пользователя в текст SQL не попадают.</p>
+<div class="code"><div class="hd">app.py · подключение к PostgreSQL (пароль скрыт)</div><pre>DB = <span class="k">dict</span>(host=os.environ.get(<span class="s">"DB_HOST"</span>, <span class="s">"localhost"</span>), port=<span class="k">int</span>(os.environ.get(<span class="s">"DB_PORT"</span>, 5432)),
+          dbname=os.environ.get(<span class="s">"DB_NAME"</span>, <span class="s">"streaming_platform"</span>),
+          user=os.environ.get(<span class="s">"DB_USER"</span>, <span class="s">"postgres"</span>),
+          password=os.environ.get(<span class="s">"DB_PASSWORD"</span>, <span class="s">"********"</span>))
+_pool = psycopg2.pool.ThreadedConnectionPool(1, 12, **DB)</pre></div>
+<div class="code avoid"><div class="hd">app.py · маршрут /studio/stats</div><pre>STATS_SQL = <span class="s">"""SELECT s.id, s.title, c.name AS category, s.started_at, s.peak_viewers,
+       COUNT(d.id) AS donations, COALESCE(SUM(d.amount), 0) AS total,
+       STRING_AGG(DISTINCT v.username, ', ') AS donors
+FROM streams s
+JOIN categories c   ON c.id = s.category_id
+{join} donations d  ON d.stream_id = s.id AND d.amount &gt;= %(min)s
+{join} viewers v    ON v.id = d.viewer_id
+WHERE s.streamer_id = %(sid)s AND (%(cat)s = 0 OR s.category_id = %(cat)s)
+GROUP BY s.id, c.name ORDER BY s.started_at DESC"""</span>
+
+<span class="k">@app.route</span>(<span class="s">"/studio/stats"</span>)
+<span class="k">def</span> studio_stats():
+    u = need(<span class="s">"streamer"</span>)                       <span class="c"># только вошедший стример</span>
+    <span class="k">if not</span> u:
+        <span class="k">return</span> redirect(url_for(<span class="s">"login"</span>))
+    f = <span class="k">dict</span>(sid=u[<span class="s">"id"</span>], cat=request.args.get(<span class="s">"cat"</span>, 0, type=<span class="k">int</span>),
+             min=<span class="k">max</span>(0, request.args.get(<span class="s">"min"</span>, 0, type=<span class="k">float</span>)))
+    show_all = <span class="s">"1"</span> <span class="k">in</span> request.args.getlist(<span class="s">"all"</span>) <span class="k">or</span> <span class="s">"all"</span> <span class="k">not in</span> request.args
+    rows = q(STATS_SQL.format(join=<span class="s">"LEFT JOIN"</span> <span class="k">if</span> show_all <span class="k">else</span> <span class="s">"JOIN"</span>), f)
+    <span class="k">return</span> render_template(<span class="s">"stats.html"</span>, rows=rows, f=f, show_all=show_all, ...)</pre></div>
+
+<h2>6. Интерфейс: что видит и что делает пользователь</h2>
+<p>Стример входит на сайт, открывает <b>Студия → «Статистика по эфирам»</b>, выбирает категорию, порог доната и галочку «Показывать эфиры без донатов», нажимает <b>«Показать»</b>. Браузер отправляет GET /studio/stats?cat=…&amp;min=…&amp;all=…, бэкенд выполняет запрос и возвращает таблицу: эфир, категория, начало, пик зрителей, число и сумма донатов, ники донатеров; сверху — итоги: число эфиров, число и сумма донатов. Слова «LEFT/INNER JOIN» пользователь не видит — для него это просто галочка «Показывать эфиры без донатов». Скриншоты сняты с рабочего сайта streamonetaphub.com, цифры совпадают с результатом запроса в разделе 4.</p>
+<div class="avoid"><img src="pr6_img/ui_left.jpg"><div class="cap">Галочка включена — LEFT JOIN: 9 эфиров, донат только у «strim» (100 000 ₸, донатер некита), у остальных 0.</div></div>
+<div class="avoid"><img src="pr6_img/ui_inner.jpg" style="width:62%"><div class="cap">Галочка снята — INNER JOIN: остаётся 1 эфир, у которого есть пара в donations.</div></div>
+
+<h2>7. Проблема и следующий шаг</h2>
+<p><b>Проблема:</b> донатов в базе по-прежнему мало (2 шт.), поэтому в отчёте почти все строки с нулями — зато хорошо видна разница LEFT и INNER JOIN. <b>Следующий шаг:</b> наполнить копию базы тестовыми донатами (INSERT … generate_series) и добавить на страницу сортировку по сумме донатов и выгрузку таблицы в CSV.</p>
+</body></html>

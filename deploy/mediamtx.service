@@ -1,0 +1,10 @@
+[Unit]
+Description=MediaMTX
+After=network.target
+
+[Service]
+ExecStart=/opt/mediamtx/mediamtx /opt/mediamtx/mediamtx.yml
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

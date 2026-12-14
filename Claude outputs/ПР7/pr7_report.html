@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<title>Шидаев_Алихан_09-12-2026</title>
+<style>
+@page { size: A4; margin: 14mm 14mm 16mm; }
+body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.5pt; color: #111; line-height: 1.38; margin: 0; }
+h1 { font-size: 17pt; margin: 0 0 2px; }
+.sub { color: #444; font-size: 9.5pt; margin-bottom: 10px; }
+h2 { font-size: 13pt; color: #1f3a68; margin: 14px 0 6px; border-bottom: 1px solid #d5dbe5; padding-bottom: 2px; }
+table.t { border-collapse: collapse; width: 100%; font-size: 9.5pt; }
+table.t th, table.t td { border: 1px solid #c8ced8; padding: 3px 7px; text-align: left; vertical-align: top; }
+table.t th { background: #eef1f6; }
+.code { background: #1e1f22; color: #d6d6d6; border-radius: 5px; font: 8.6pt/1.35 Consolas, monospace; margin: 6px 0; overflow: hidden; break-inside: avoid; }
+.code .hd { background: #2b2d30; color: #9aa0a6; font: 8pt Consolas, monospace; padding: 4px 10px; }
+.code pre { margin: 0; padding: 7px 10px; white-space: pre; }
+.code pre.r { font-size: 7.9pt; }
+.k { color: #6fa8ff; } .s { color: #8fd18f; } .c { color: #7f8790; } .h { background: #3a3320; }
+img { width: 100%; border: 1px solid #c8ced8; border-radius: 4px; }
+.cap { font-size: 8.8pt; color: #555; margin: 2px 0 8px; }
+.two { display: flex; gap: 10px; } .two > div { flex: 1; min-width: 0; }
+.avoid { break-inside: avoid; }
+p { margin: 5px 0; }
+code { font-family: Consolas, monospace; font-size: 9pt; }
+</style></head><body>
+
+<h1>ПМ01: Практическая работа №7. Использование подзапросов в SQL-запросах</h1>
+<div class="sub">Шидаев Алихан, группа ПО2506 · Проект StreamHub — стриминговая платформа (PostgreSQL, Flask), сайт streamonetaphub.com</div>
+
+<h2>1. Что изменилось в проекте</h2>
+<table class="t">
+<tr><th>Изменение после отчёта №6</th><th style="width:70px">Статус</th></tr>
+<tr><td>Новая страница студии «Лучшие эфиры» (<b>/studio/best</b>): эфиры стримера по убыванию пика зрителей, средний пик в категории, число сообщений в чате</td><td>готово</td></tr>
+<tr><td>Фильтр «Только эфиры, где пик зрителей выше моего среднего» — сравнение с итогом по всем эфирам</td><td>готово</td></tr>
+<tr><td>Поиск «Эфиры, где был зритель»: по нику (или его части) находятся эфиры, где зритель писал в чат или донатил</td><td>готово</td></tr>
+<tr><td>Кнопка «Лучшие эфиры» в шапке Студии; страница выложена на сайт streamonetaphub.com</td><td>готово</td></tr>
+</table>
+
+<h2>2. Где стоят подзапросы и что они возвращают</h2>
+<table class="t">
+<tr><th style="width:24%">Подзапрос</th><th style="width:20%">Часть запроса</th><th style="width:18%">Что возвращает</th><th>Зачем</th></tr>
+<tr><td><code>(SELECT AVG(peak_viewers) FROM streams WHERE streamer_id = …)</code></td><td>условие отбора (WHERE)</td><td>одно значение — 3.9</td><td>Сравнение с итогом по всем строкам: оставить эфиры с пиком выше моего среднего.</td></tr>
+<tr><td><code>s.id IN (SELECT stream_id FROM chat_messages … UNION SELECT stream_id FROM donations …)</code></td><td>условие отбора (WHERE … IN)</td><td>список значений — id эфиров</td><td>Отбор по списку: эфиры, где зритель с введённым ником писал в чат или донатил.</td></tr>
+<tr><td><code>(SELECT category_id, AVG(peak_viewers) … GROUP BY category_id) ca</code></td><td>источник данных (FROM / JOIN)</td><td>таблица — по строке на категорию</td><td>Промежуточный набор: средний пик в каждой категории, с которым сравнивается каждый эфир.</td></tr>
+<tr><td><code>(SELECT COUNT(*) FROM chat_messages m WHERE m.stream_id = s.id …)</code></td><td>список столбцов (SELECT)</td><td>одно значение на каждую строку</td><td>Число сообщений в чате каждого эфира; подзапрос связан с внешним запросом через s.id.</td></tr>
+</table>
+
+<h2>3. Почему подзапрос, а не соединение таблиц</h2>
+<p><b>Отбор по списку (IN).</b> Один зритель может написать в эфире много сообщений и ещё задонатить. Если соединить streams с chat_messages и donations через JOIN, эфир повторится столько раз, сколько у зрителя записей, и понадобится DISTINCT. IN только проверяет «есть ли id эфира в списке», поэтому каждый эфир выходит один раз. Проверка (запрос 4): для эфиров alikhan IN даёт <b>1 строку</b>, JOIN — <b>2 строки</b> (у «strim» есть и сообщение, и донат некиты).</p>
+<p><b>Сравнение со средним.</b> Среднее — итог по всем эфирам, а WHERE проверяет каждую строку отдельно; написать <code>WHERE peak_viewers &gt; AVG(peak_viewers)</code> нельзя. Подзапрос сначала считает одно число, потом внешний запрос сравнивает с ним каждый эфир.</p>
+<p><b>Подзапрос в FROM и в SELECT.</b> Средний пик по категориям и число сообщений — это итоги по другим таблицам. Если сделать их через JOIN + GROUP BY во внешнем запросе, пришлось бы группировать по всем столбцам эфира, а COUNT по чату испортился бы от размножения строк. Подзапросы считают каждый итог отдельно, и внешний запрос остаётся простым.</p>
+
+<h2>4. Запросы и результаты</h2>
+<div class="code"><div class="hd">pr7_subquery.sql · запрос 1 · база streaming_platform на сервере streamonetaphub.com · стример alikhan (id = 2)</div><pre><span class="k">SELECT</span> s.id, s.title, c.name <span class="k">AS</span> category, s.started_at, s.peak_viewers,
+       <span class="h">(<span class="k">SELECT COUNT</span>(*) <span class="k">FROM</span> chat_messages m
+         <span class="k">WHERE</span> m.stream_id = s.id <span class="k">AND NOT</span> m.deleted)</span>          <span class="k">AS</span> messages,   <span class="c">-- в списке столбцов</span>
+       <span class="k">ROUND</span>(ca.avg_peak, 1)                                  <span class="k">AS</span> cat_avg
+<span class="k">FROM</span> streams s
+<span class="k">JOIN</span> categories c <span class="k">ON</span> c.id = s.category_id
+<span class="k">JOIN</span> <span class="h">(<span class="k">SELECT</span> category_id, <span class="k">AVG</span>(peak_viewers) <span class="k">AS</span> avg_peak
+        <span class="k">FROM</span> streams <span class="k">WHERE</span> streamer_id = 2
+       <span class="k">GROUP BY</span> category_id)</span> ca <span class="k">ON</span> ca.category_id = s.category_id          <span class="c">-- в источнике данных</span>
+<span class="k">WHERE</span> s.streamer_id = 2
+<span class="k">ORDER BY</span> s.peak_viewers <span class="k">DESC</span>, s.started_at <span class="k">DESC</span>;</pre>
+<div class="hd">РЕЗУЛЬТАТ · 9 rows</div><pre class="r">  id   |      title       |   category   |     started_at      | peak_viewers | messages | cat_avg
+-------+------------------+--------------+---------------------+--------------+----------+---------
+     2 | strim            | CS2          | 2026-11-25 01:19:49 |           11 |        1 |     4.7
+     6 | faceit           | CS2          | 2026-12-04 11:04:20 |            9 |        0 |     4.7
+     4 | фасик            | CS2          | 2026-12-04 09:53:52 |            7 |        0 |     4.7
+     7 | faceit           | CS2          | 2026-12-05 14:17:12 |            3 |        0 |     4.7
+ 50011 | .                | CS2          | 2026-12-07 15:05:23 |            1 |        0 |     4.7
+ 50010 | играем в премьер | Apex Legends | 2026-12-07 09:10:22 |            1 |        0 |     1.0
+ 50009 | играем в премьер | Apex Legends | 2026-12-07 09:10:19 |            1 |        0 |     1.0
+ 50008 | кс2              | CS2          | 2026-12-05 17:33:11 |            1 |        0 |     4.7
+     3 | фасик            | CS2          | 2026-12-03 05:03:34 |            1 |        0 |     4.7</pre></div>
+
+<div class="code"><div class="hd">запрос 2 · сравнение с итогом по всем строкам (подзапрос в WHERE возвращает одно значение)</div><pre><span class="k">SELECT</span> s.id, s.title, s.peak_viewers,
+       (<span class="k">SELECT ROUND</span>(<span class="k">AVG</span>(peak_viewers), 1) <span class="k">FROM</span> streams <span class="k">WHERE</span> streamer_id = 2) <span class="k">AS</span> my_avg
+<span class="k">FROM</span> streams s
+<span class="k">WHERE</span> s.streamer_id = 2
+  <span class="k">AND</span> s.peak_viewers &gt; <span class="h">(<span class="k">SELECT AVG</span>(peak_viewers) <span class="k">FROM</span> streams <span class="k">WHERE</span> streamer_id = 2)</span>
+<span class="k">ORDER BY</span> s.peak_viewers <span class="k">DESC</span>;</pre>
+<div class="hd">РЕЗУЛЬТАТ · 3 rows</div><pre> id | title  | peak_viewers | my_avg
+----+--------+--------------+--------
+  2 | strim  |           11 |    3.9
+  6 | faceit |            9 |    3.9
+  4 | фасик  |            7 |    3.9</pre></div>
+
+<div class="code"><div class="hd">запрос 3 · отбор по списку (подзапрос в WHERE … IN возвращает список id эфиров)</div><pre><span class="k">SELECT</span> s.id, s.title, s.peak_viewers
+<span class="k">FROM</span> streams s
+<span class="k">WHERE</span> s.streamer_id = 2
+  <span class="k">AND</span> s.id <span class="k">IN</span> <span class="h">(<span class="k">SELECT</span> m.stream_id <span class="k">FROM</span> chat_messages m <span class="k">JOIN</span> viewers v <span class="k">ON</span> v.id = m.viewer_id
+                <span class="k">WHERE</span> v.username <span class="k">ILIKE</span> <span class="s">'%нек%'</span>
+               <span class="k">UNION</span>
+               <span class="k">SELECT</span> d.stream_id <span class="k">FROM</span> donations d <span class="k">JOIN</span> viewers v <span class="k">ON</span> v.id = d.viewer_id
+                <span class="k">WHERE</span> v.username <span class="k">ILIKE</span> <span class="s">'%нек%'</span>)</span>;</pre>
+<div class="hd">РЕЗУЛЬТАТ · 1 row</div><pre> id | title | peak_viewers
+----+-------+--------------
+  2 | strim |           11</pre></div>
+
+<div class="code"><div class="hd">запрос 4 · IN против JOIN (см. pr7_subquery.sql) · 2 rows</div><pre>      way       | rows
+----------------+------
+ IN (подзапрос) |    1
+ JOIN           |    2</pre></div>
+
+<h2>5. Бэкенд: подключение к базе, передача значения от пользователя</h2>
+<p>Бэкенд — Flask (app.py) с драйвером psycopg2. Параметры подключения берутся из переменных окружения (на сервере — файл /etc/streamhub.env), соединения хранятся в пуле ThreadedConnectionPool. Функция <code>q(sql, params)</code> берёт соединение из пула, выполняет запрос и возвращает строки как словари. Запрос выполняется в обработчике маршрута <b>/studio/best</b>.</p>
+<p><b>Значения от пользователя</b> приходят из формы в адресной строке: <code>?who=нек&amp;above=1</code>. Бэкенд <b>не вставляет их в текст SQL</b>: в запросе стоят метки <code>%(who)s</code> и <code>%(above)s</code>, а значения передаются отдельно словарём <code>f</code>; psycopg2 сам экранирует их, поэтому SQL-инъекция невозможна. Символы <code>%</code> и <code>_</code> в нике экранируются, чтобы ILIKE искал их как обычный текст; ник обрезается до 50 символов. id стримера берётся из сессии, а не из формы — чужие эфиры посмотреть нельзя.</p>
+<div class="code"><div class="hd">app.py · подключение к PostgreSQL (пароль скрыт)</div><pre>DB = <span class="k">dict</span>(host=os.environ.get(<span class="s">"DB_HOST"</span>, <span class="s">"localhost"</span>), port=<span class="k">int</span>(os.environ.get(<span class="s">"DB_PORT"</span>, 5432)),
+          dbname=os.environ.get(<span class="s">"DB_NAME"</span>, <span class="s">"streaming_platform"</span>),
+          user=os.environ.get(<span class="s">"DB_USER"</span>, <span class="s">"postgres"</span>),
+          password=os.environ.get(<span class="s">"DB_PASSWORD"</span>, <span class="s">"********"</span>))
+_pool = psycopg2.pool.ThreadedConnectionPool(1, 12, **DB)</pre></div>
+<div class="code"><div class="hd">app.py · запрос и маршрут /studio/best</div><pre>BEST_SQL = <span class="s">"""SELECT s.id, s.title, c.name AS category, s.started_at, s.peak_viewers,
+       (SELECT COUNT(*) FROM chat_messages m
+         WHERE m.stream_id = s.id AND NOT m.deleted) AS messages,
+       ROUND(ca.avg_peak, 1) AS cat_avg
+FROM streams s
+JOIN categories c ON c.id = s.category_id
+JOIN (SELECT category_id, AVG(peak_viewers) AS avg_peak FROM streams
+       WHERE streamer_id = %(sid)s GROUP BY category_id) ca ON ca.category_id = s.category_id
+WHERE s.streamer_id = %(sid)s
+  AND (NOT %(above)s OR s.peak_viewers &gt;
+        (SELECT AVG(peak_viewers) FROM streams WHERE streamer_id = %(sid)s))
+  AND (%(who)s = '' OR s.id IN (
+        SELECT m.stream_id FROM chat_messages m JOIN viewers v ON v.id = m.viewer_id
+         WHERE v.username ILIKE %(who)s
+        UNION
+        SELECT d.stream_id FROM donations d JOIN viewers v ON v.id = d.viewer_id
+         WHERE v.username ILIKE %(who)s))
+ORDER BY s.peak_viewers DESC, s.started_at DESC"""</span>
+
+<span class="k">@app.route</span>(<span class="s">"/studio/best"</span>)
+<span class="k">def</span> studio_best():
+    u = need(<span class="s">"streamer"</span>)                                    <span class="c"># только вошедший стример</span>
+    <span class="k">if not</span> u:
+        <span class="k">return</span> redirect(url_for(<span class="s">"login"</span>))
+    who = request.args.get(<span class="s">"who"</span>, <span class="s">""</span>).strip()[:50]
+    like = who.replace(<span class="s">"\\"</span>, <span class="s">"\\\\"</span>).replace(<span class="s">"%"</span>, <span class="s">"\\%"</span>).replace(<span class="s">"_"</span>, <span class="s">"\\_"</span>)
+    f = <span class="k">dict</span>(sid=u[<span class="s">"id"</span>], above=request.args.get(<span class="s">"above"</span>) == <span class="s">"1"</span>,
+             who=<span class="s">f"%{like}%"</span> <span class="k">if</span> who <span class="k">else</span> <span class="s">""</span>)
+    rows = q(BEST_SQL, f)                                       <span class="c"># значения идут отдельно от SQL</span>
+    avg = q(<span class="s">"SELECT ROUND(AVG(peak_viewers), 1) AS a FROM streams WHERE streamer_id = %s"</span>,
+            (u[<span class="s">"id"</span>],), one=<span class="k">True</span>)[<span class="s">"a"</span>]
+    <span class="k">return</span> render_template(<span class="s">"best.html"</span>, rows=rows, who=who, above=f[<span class="s">"above"</span>], avg=avg)</pre></div>
+
+<h2>6. Интерфейс: что видит и что делает пользователь</h2>
+<p>Стример входит на сайт и открывает <b>Студия → «Лучшие эфиры»</b>. Сверху — форма: поле «Эфиры, где был зритель» и галочка «Только эфиры, где пик зрителей выше моего среднего»; под ней — итоги (число эфиров, мой средний пик, лучший пик) и таблица эфиров по убыванию пика. Эфиры выше среднего отмечены ▲. Стример вводит ник или ставит галочку и нажимает <b>«Показать»</b>. Скриншоты сняты с рабочего сайта streamonetaphub.com, цифры совпадают с запросами из раздела 4.</p>
+<div class="avoid"><img src="img/ui_all.jpg" style="width:78%"><div class="cap">Без фильтров — запрос 1: 9 эфиров, средний пик в категории (CS2 — 4.7, Apex Legends — 1.0) и число сообщений в чате.</div></div>
+<div class="two avoid">
+<div><img src="img/ui_above.jpg"><div class="cap">Галочка «выше моего среднего» — запрос 2: 3 эфира с пиком больше 3.9.</div></div>
+<div><img src="img/ui_who.jpg"><div class="cap">Поиск зрителя «нек» — запрос 3: 1 эфир, где некита писал в чат и донатил.</div></div>
+</div>
+
+<div class="avoid"><h2>7. Проблема и следующий шаг</h2>
+<p><b>Проблема:</b> в базе пока мало сообщений чата и донатов (по 2), поэтому поиск зрителя находит один эфир, а столбец «Сообщений в чате» почти везде 0. <b>Следующий шаг:</b> добавить на страницу сравнение со средним пиком всей платформы (подзапрос по эфирам всех стримеров) и вывести топ-5 самых активных зрителей канала через подзапрос в FROM.</p></div>
+</body></html>

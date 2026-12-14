@@ -17,8 +17,12 @@ $root = $PSScriptRoot
 function Say($m, $c = "Cyan") { Write-Host "[deploy] $m" -ForegroundColor $c }
 
 # 1. Синтаксис app.py
+# настоящий Python, а не заглушка Microsoft Store из WindowsApps (она печатает «Python» и падает)
+$py = Get-Command python, py -All -CommandType Application -ErrorAction SilentlyContinue |
+      Where-Object { $_.Source -notlike "*\WindowsApps\*" } | Select-Object -First 1 -ExpandProperty Source
+if (-not $py) { Say "не найден Python (нужен для проверки синтаксиса), выкладка отменена" Red; exit 1 }
 Say "проверка синтаксиса app.py"
-python -I -c "import ast,sys; [ast.parse(open(f, encoding='utf-8').read()) for f in sys.argv[1:]]" "$root\app.py" "$root\translations.py"
+& $py -I -c "import ast,sys; [ast.parse(open(f, encoding='utf-8').read()) for f in sys.argv[1:]]" "$root\app.py" "$root\translations.py"
 if ($LASTEXITCODE -ne 0) { Say "в app.py синтаксическая ошибка, выкладка отменена" Red; exit 1 }
 
 # 2. Сборка пакета во временной папке

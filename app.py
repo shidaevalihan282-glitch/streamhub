@@ -238,6 +238,84 @@ LEFT JOIN streams s ON s.category_id = c.id
 GROUP BY c.id, c.name"""
 
 
+# ---------- ПР10: партиционирование ----------
+# Сообщения чата — самая быстрорастущая таблица: каждое сообщение каждого эфира. Делим её на части
+# по месяцу отправки (sent_at). Запрос чата эфира читает только месяцы этого эфира, а старый месяц
+# можно отсоединить (DETACH PARTITION) и унести в архив, не трогая остальной чат.
+# Перевод старой обычной таблицы в разделённую: один раз, в одной транзакции, данные переносятся.
+CHAT_PARTITIONED = """
+DO $$
+DECLARE
+    m    date;
+    stop date := (date_trunc('month', LOCALTIMESTAMP) + INTERVAL '1 month')::date;
+BEGIN
+    IF (SELECT relkind FROM pg_class WHERE oid = 'chat_messages'::regclass) = 'p' THEN
+        RETURN;  -- таблица уже разделена на части
+    END IF;
+    ALTER TABLE chat_messages RENAME TO chat_messages_old;
+    ALTER INDEX IF EXISTS chat_messages_pkey RENAME TO chat_messages_old_pkey;
+    ALTER SEQUENCE chat_messages_id_seq OWNED BY NONE;
+
+    CREATE TABLE chat_messages (
+        id        INT          NOT NULL DEFAULT nextval('chat_messages_id_seq'),
+        stream_id INT          NOT NULL REFERENCES streams(id) ON DELETE CASCADE,
+        viewer_id INT          NOT NULL REFERENCES viewers(id) ON DELETE CASCADE,
+        text      VARCHAR(300) NOT NULL,
+        sent_at   TIMESTAMP    NOT NULL DEFAULT NOW(),
+        deleted   BOOLEAN      NOT NULL DEFAULT FALSE,
+        PRIMARY KEY (id, sent_at)          -- ключ раздела обязан входить в первичный ключ
+    ) PARTITION BY RANGE (sent_at);
+
+    -- часть на каждый месяц: от первого эфира (или самого старого сообщения) до следующего месяца
+    m := date_trunc('month', LEAST((SELECT MIN(started_at) FROM streams),
+                                   (SELECT MIN(sent_at) FROM chat_messages_old),
+                                   LOCALTIMESTAMP))::date;
+    WHILE m <= stop LOOP
+        EXECUTE 'CREATE TABLE chat_messages_' || to_char(m, 'YYYY_MM') || ' PARTITION OF chat_messages'
+             || ' FOR VALUES FROM (' || quote_literal(m) || ') TO ('
+             || quote_literal((m + INTERVAL '1 month')::date) || ')';
+        m := (m + INTERVAL '1 month')::date;
+    END LOOP;
+
+    INSERT INTO chat_messages (id, stream_id, viewer_id, text, sent_at, deleted)
+    SELECT id, stream_id, viewer_id, text, COALESCE(sent_at, LOCALTIMESTAMP), deleted
+    FROM chat_messages_old;
+    DROP TABLE chat_messages_old;
+    ALTER SEQUENCE chat_messages_id_seq OWNED BY chat_messages.id;
+    CREATE INDEX chat_stream_idx    ON chat_messages (stream_id, sent_at DESC);
+    CREATE INDEX chat_stream_id_idx ON chat_messages (stream_id, id);
+END $$"""
+
+# Части на текущий и следующий месяц. Сайт создаёт их заранее, чтобы INSERT всегда нашёл свою часть.
+CHAT_NEXT_PARTS = """
+DO $$
+DECLARE m date := date_trunc('month', LOCALTIMESTAMP)::date;
+BEGIN
+    FOR i IN 1..2 LOOP
+        IF to_regclass('chat_messages_' || to_char(m, 'YYYY_MM')) IS NULL THEN
+            EXECUTE 'CREATE TABLE chat_messages_' || to_char(m, 'YYYY_MM') || ' PARTITION OF chat_messages'
+                 || ' FOR VALUES FROM (' || quote_literal(m) || ') TO ('
+                 || quote_literal((m + INTERVAL '1 month')::date) || ')';
+        END IF;
+        m := (m + INTERVAL '1 month')::date;
+    END LOOP;
+END $$"""
+_chat_parts_month = None
+
+
+def ensure_chat_parts():
+    """Раз в месяц (на каждый процесс сайта) проверяем, что части чата на этот и следующий месяц есть."""
+    global _chat_parts_month
+    month = datetime.now().strftime("%Y-%m")
+    if _chat_parts_month == month:
+        return
+    try:
+        q(CHAT_NEXT_PARTS)
+        _chat_parts_month = month
+    except psycopg2.Error as e:  # два процесса создали одну часть одновременно: следующий вызов проверит снова
+        print("CHAT PARTITIONS WARNING:", str(e).splitlines()[0], file=sys.stderr)
+
+
 def migrate(sql):
     """Миграция, которая не должна ронять запуск сайта: ошибку пишем в журнал и идём дальше."""
     try:
@@ -397,6 +475,9 @@ def setup():
     migrate(V_CHANNEL_SETTINGS)
     migrate(MV_CATEGORY_STATS)
     migrate("CREATE UNIQUE INDEX IF NOT EXISTS mv_category_stats_id ON mv_category_stats (category_id)")
+    # ПР10: чат разделён на части по месяцам
+    migrate(CHAT_PARTITIONED)
+    ensure_chat_parts()
     q("""INSERT INTO categories (name) VALUES
             ('Just Chatting'), ('CS2'), ('Minecraft'), ('Dota 2'),
             ('Музыка'), ('Программирование'), ('Valorant'), ('Fortnite'), ('GTA V'),
@@ -875,14 +956,16 @@ def api_state(sid):
                    views=s["views"], followers=s["followers"])
 
 
-CHAT_STATE = ("SELECT s.id, s.streamer_id, (s.ended_at IS NULL) AS live, st.nickname, st.slow_mode, st.followers_only, "
+CHAT_STATE = ("SELECT s.id, s.streamer_id, (s.ended_at IS NULL) AS live, s.started_at, s.ended_at, "
+              "st.nickname, st.slow_mode, st.followers_only, "
               + VNOW + " AS viewers FROM streams s JOIN streamers st ON st.id = s.streamer_id WHERE s.id = %s")
 MSG_SQL = ("SELECT m.id, m.sent_at, m.text, v.username, "
            "(LOWER(v.username) = LOWER(%s)) AS is_owner, "
            "EXISTS(SELECT 1 FROM moderators md WHERE md.streamer_id = %s AND md.viewer_id = m.viewer_id) AS is_mod, "
            "EXISTS(SELECT 1 FROM donations d WHERE d.stream_id = m.stream_id AND d.viewer_id = m.viewer_id) AS is_donor "
            "FROM chat_messages m JOIN viewers v ON v.id = m.viewer_id "
-           "WHERE m.stream_id = %s AND NOT m.deleted AND ")
+           # ПР10: границы эфира по дате — база читает только части чата за месяцы этого эфира
+           "WHERE m.stream_id = %s AND m.sent_at BETWEEN %s AND %s AND NOT m.deleted AND ")
 DON_SQL = ("SELECT d.id, d.created_at, d.amount, d.message, v.username FROM donations d "
            "JOIN viewers v ON v.id = d.viewer_id WHERE d.stream_id = %s AND ")
 CHAT_HELP = ("Команды: /me текст, /help. Модераторам: /timeout ник [сек], /ban ник, /unban ник, /delete номер, "
@@ -913,7 +996,9 @@ def api_chat(sid):
         abort(404)
     a = account()
     lm, ld = request.args.get("m", type=int), request.args.get("d", type=int)
-    head = (s["nickname"], s["streamer_id"], sid)
+    # чат открыт только в прямом эфире, поэтому все сообщения лежат между началом и концом эфира
+    span = (s["started_at"], s["ended_at"] or datetime.max)
+    head = (s["nickname"], s["streamer_id"], sid) + span
     if lm is None:  # первая загрузка: последние сообщения (у записи эфира их больше)
         msgs = q(MSG_SQL + "m.id > 0 ORDER BY m.id DESC LIMIT %s", head + (60 if s["live"] else 300,))[::-1]
         dons = q(DON_SQL + "d.id > 0 ORDER BY d.id DESC LIMIT 15", (sid,))[::-1]
@@ -921,8 +1006,9 @@ def api_chat(sid):
     else:  # дальше только новое
         msgs = q(MSG_SQL + "m.id > %s ORDER BY m.id LIMIT 100", head + (lm,))
         dons = q(DON_SQL + "d.id > %s ORDER BY d.id LIMIT 30", (sid, ld or 0))
-        dels = [r["id"] for r in q("SELECT id FROM chat_messages WHERE stream_id = %s AND deleted AND id > %s",
-                                    (sid, max(lm - 300, 0)))]
+        dels = [r["id"] for r in q("SELECT id FROM chat_messages WHERE stream_id = %s "
+                                    "AND sent_at BETWEEN %s AND %s AND deleted AND id > %s",
+                                    (sid,) + span + (max(lm - 300, 0),))]
 
     def badges(r):
         return [c for c, on in (("b", r["is_owner"]), ("m", r["is_mod"]), ("d", r["is_donor"])) if on]
@@ -1054,6 +1140,7 @@ def chat(sid):
                  AND sent_at > NOW() - INTERVAL '{gap} seconds' LIMIT 1""", (sid, a["vid"]), one=True):
             return jsonify(ok=False, error=T("Медленный режим: одно сообщение в {gap} сек.", gap=gap) if gap > 1
                            else T("Не так быстро, подожди секунду")), 429
+    ensure_chat_parts()  # первое сообщение нового месяца: часть на этот месяц уже должна быть
     r = q("INSERT INTO chat_messages (stream_id, viewer_id, text) VALUES (%s, %s, %s) RETURNING id",
           (sid, a["vid"], text), one=True)
     return jsonify(ok=True, id=r["id"])

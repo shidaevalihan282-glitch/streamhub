@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<title>Шидаев_Алихан_14-12-2026</title>
+<style>
+@page { size: A4; margin: 14mm 14mm 16mm; }
+body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.5pt; color: #111; line-height: 1.38; margin: 0; }
+h1 { font-size: 17pt; margin: 0 0 2px; }
+.sub { color: #444; font-size: 9.5pt; margin-bottom: 10px; }
+h2 { font-size: 13pt; color: #1f3a68; margin: 14px 0 6px; border-bottom: 1px solid #d5dbe5; padding-bottom: 2px; }
+table.t { border-collapse: collapse; width: 100%; font-size: 9.5pt; }
+table.t th, table.t td { border: 1px solid #c8ced8; padding: 3px 7px; text-align: left; vertical-align: top; }
+table.t th { background: #eef1f6; }
+.code { background: #1e1f22; color: #d6d6d6; border-radius: 5px; font: 8.6pt/1.35 Consolas, monospace; margin: 6px 0; overflow: hidden; break-inside: avoid; }
+.code .hd { background: #2b2d30; color: #9aa0a6; font: 8pt Consolas, monospace; padding: 4px 10px; }
+.code pre { margin: 0; padding: 7px 10px; white-space: pre; }
+.code pre.r { font-size: 7.9pt; }
+.k { color: #6fa8ff; } .s { color: #8fd18f; } .c { color: #7f8790; } .h { background: #3a3320; } .e { color: #ff8f8f; }
+img { width: 100%; border: 1px solid #c8ced8; border-radius: 4px; }
+.cap { font-size: 8.8pt; color: #555; margin: 2px 0 8px; }
+.avoid { break-inside: avoid; }
+.why { break-inside: avoid; background: #f3f6fb; border-left: 3px solid #1f3a68; padding: 4px 9px; margin: 6px 0 4px; }
+p { margin: 5px 0; }
+code { font-family: Consolas, monospace; font-size: 9pt; }
+</style></head><body>
+
+<h1>ПМ01: Практическая работа №10. Реализация партиционирования таблиц</h1>
+<div class="sub">Шидаев Алихан, группа ПО2506 · Проект StreamHub — стриминговая платформа (PostgreSQL, Flask), сайт streamonetaphub.com</div>
+
+<h2>1. Что изменилось в проекте</h2>
+<table class="t">
+<tr><th>Изменение после отчёта №9</th><th style="width:70px">Статус</th></tr>
+<tr><td>Таблица сообщений чата <b>chat_messages</b> разделена на части по месяцу отправки: <code>PARTITION BY RANGE (sent_at)</code>. Старая обычная таблица переведена в разделённую при запуске сайта (миграция <code>CHAT_PARTITIONED</code> в app.py), все сообщения перенесены в одной транзакции.</td><td>готово</td></tr>
+<tr><td>Сайт сам создаёт части на текущий и следующий месяц (<code>ensure_chat_parts()</code>): при запуске и перед первым сообщением нового месяца. Новое сообщение всегда находит свою часть.</td><td>готово</td></tr>
+<tr><td>Чат эфира (<code>/api/chat/&lt;id&gt;</code>) ищет сообщения только между началом и концом эфира. Поэтому PostgreSQL читает только части за месяцы этого эфира, а остальные пропускает.</td><td>готово</td></tr>
+<tr><td>Всё выложено на сайт streamonetaphub.com. Перед переводом таблицы сделана резервная копия chat_messages на сервере.</td><td>готово</td></tr>
+</table>
+
+<h2>2. Разделённая таблица проекта</h2>
+<table class="t">
+<tr><th style="width:24%">Таблица / часть</th><th style="width:34%">Границы (sent_at)</th><th>Что хранит</th></tr>
+<tr><td><code>chat_messages</code></td><td>ключ раздела: <code>sent_at</code>, RANGE</td><td>сообщения чата: эфир, зритель, текст, время, пометка «удалено». Первичный ключ <code>(id, sent_at)</code>: ключ раздела обязан входить в первичный ключ</td></tr>
+<tr><td><code>chat_messages_2026_11</code></td><td>с 2026-11-01 до 2026-12-01</td><td>ноябрь 2026 (с месяца первого эфира сайта)</td></tr>
+<tr><td><code>chat_messages_2026_12</code></td><td>с 2026-12-01 до 2027-01-01</td><td>декабрь 2026, текущий месяц</td></tr>
+<tr><td><code>chat_messages_2027_01</code></td><td>с 2027-01-01 до 2027-02-01</td><td>январь 2027, создана сайтом заранее</td></tr>
+</table>
+<p>Почему чат: это самая быстрорастущая таблица стриминговой платформы, в неё пишет каждый зритель каждого эфира, а читают её почти всегда по одному эфиру, то есть по короткому отрезку времени.</p>
+<p>Все запросы выполнены в базе <b>streaming_platform</b> на сервере streamonetaphub.com от пользователя сайта (владельца таблиц), файл <code>pr10_partitions.sql</code>. Тестовые вставки, новая часть и отсоединение сделаны внутри транзакций и отменены через ROLLBACK, настоящие данные сайта не изменились.</p>
+
+<div class="avoid"><h2>3. Пункт 1. Таблица, разделённая на части по дате</h2>
+<div class="code"><div class="hd">app.py · CHAT_PARTITIONED · CREATE TABLE … PARTITION BY RANGE и части через PARTITION OF</div><pre><span class="k">CREATE TABLE</span> chat_messages (
+    id        <span class="k">INT</span>          <span class="k">NOT NULL DEFAULT</span> nextval(<span class="s">'chat_messages_id_seq'</span>),
+    stream_id <span class="k">INT</span>          <span class="k">NOT NULL REFERENCES</span> streams(id) <span class="k">ON DELETE CASCADE</span>,
+    viewer_id <span class="k">INT</span>          <span class="k">NOT NULL REFERENCES</span> viewers(id) <span class="k">ON DELETE CASCADE</span>,
+    text      <span class="k">VARCHAR</span>(300) <span class="k">NOT NULL</span>,
+    sent_at   <span class="k">TIMESTAMP</span>    <span class="k">NOT NULL DEFAULT</span> NOW(),
+    deleted   <span class="k">BOOLEAN</span>      <span class="k">NOT NULL DEFAULT FALSE</span>,
+    <span class="k">PRIMARY KEY</span> (id, sent_at)          <span class="c">-- ключ раздела обязан входить в первичный ключ</span>
+) <span class="h"><span class="k">PARTITION BY RANGE</span> (sent_at)</span>;
+
+<span class="c">-- часть на каждый месяц: от первого эфира до следующего месяца (в app.py — цикл с EXECUTE)</span>
+<span class="k">CREATE TABLE</span> chat_messages_2026_11 <span class="h"><span class="k">PARTITION OF</span> chat_messages</span>
+    <span class="k">FOR VALUES FROM</span> (<span class="s">'2026-11-01'</span>) <span class="k">TO</span> (<span class="s">'2026-12-01'</span>);
+<span class="k">CREATE TABLE</span> chat_messages_2026_12 <span class="h"><span class="k">PARTITION OF</span> chat_messages</span>
+    <span class="k">FOR VALUES FROM</span> (<span class="s">'2026-12-01'</span>) <span class="k">TO</span> (<span class="s">'2027-01-01'</span>);
+<span class="k">CREATE TABLE</span> chat_messages_2027_01 <span class="h"><span class="k">PARTITION OF</span> chat_messages</span>
+    <span class="k">FOR VALUES FROM</span> (<span class="s">'2027-01-01'</span>) <span class="k">TO</span> (<span class="s">'2027-02-01'</span>);
+
+<span class="c">-- перенос старых сообщений: каждая строка сама попадает в часть своего месяца</span>
+<span class="k">INSERT INTO</span> chat_messages (id, stream_id, viewer_id, text, sent_at, deleted)
+<span class="k">SELECT</span> id, stream_id, viewer_id, text, <span class="k">COALESCE</span>(sent_at, <span class="k">LOCALTIMESTAMP</span>), deleted
+<span class="k">FROM</span> chat_messages_old;</pre></div></div>
+<div class="code"><div class="hd">1б · части таблицы и их границы</div><pre><span class="k">SELECT</span> c.relname <span class="k">AS</span> part, pg_get_expr(c.relpartbound, c.oid) <span class="k">AS</span> bounds
+<span class="k">FROM</span> pg_inherits i <span class="k">JOIN</span> pg_class c <span class="k">ON</span> c.oid = i.inhrelid
+<span class="k">WHERE</span> i.inhparent = <span class="s">'chat_messages'</span>::regclass <span class="k">ORDER BY</span> c.relname;</pre>
+<div class="hd">РЕЗУЛЬТАТ · 3 rows</div><pre class="r">         part          |                               bounds
+-----------------------+--------------------------------------------------------------------
+ chat_messages_2026_11 | FOR VALUES FROM ('2026-11-01 00:00:00') TO ('2026-12-01 00:00:00')
+ chat_messages_2026_12 | FOR VALUES FROM ('2026-12-01 00:00:00') TO ('2027-01-01 00:00:00')
+ chat_messages_2027_01 | FOR VALUES FROM ('2027-01-01 00:00:00') TO ('2027-02-01 00:00:00')</pre></div>
+<div class="code"><div class="hd">1в · INSERT строк в каждую часть (в транзакции, потом ROLLBACK)</div><pre><span class="k">BEGIN</span>;
+<span class="k">INSERT INTO</span> chat_messages (stream_id, viewer_id, text, sent_at) <span class="k">VALUES</span>
+    (2, 2, <span class="s">'ПР10: сообщение в ноябре'</span>,  <span class="s">'2026-11-28 20:00'</span>),
+    (2, 2, <span class="s">'ПР10: сообщение в декабре'</span>, <span class="s">'2026-12-02 12:00'</span>)
+<span class="k">RETURNING</span> id, sent_at, tableoid::regclass <span class="k">AS</span> part;
+
+<span class="k">SELECT</span> tableoid::regclass <span class="k">AS</span> part, <span class="k">COUNT</span>(*) <span class="k">AS</span> messages,
+       <span class="k">MIN</span>(sent_at)::timestamp(0) <span class="k">AS</span> first_msg, <span class="k">MAX</span>(sent_at)::timestamp(0) <span class="k">AS</span> last_msg
+<span class="k">FROM</span> chat_messages <span class="k">GROUP BY</span> tableoid <span class="k">ORDER BY</span> part;
+<span class="k">ROLLBACK</span>;</pre>
+<div class="hd">РЕЗУЛЬТАТ · INSERT … RETURNING (2 rows) и строки по частям (2 rows)</div><pre class="r">   id   |       sent_at       |         part
+--------+---------------------+-----------------------
+ 200003 | 2026-11-28 20:00:00 | chat_messages_2026_11
+ 200004 | 2026-12-02 12:00:00 | chat_messages_2026_12
+
+         part          | messages |      first_msg      |      last_msg
+-----------------------+----------+---------------------+---------------------
+ chat_messages_2026_11 |        1 | 2026-11-28 20:00:00 | 2026-11-28 20:00:00
+ chat_messages_2026_12 |        3 | 2026-12-02 01:18:02 | 2026-12-04 18:37:26</pre></div>
+<p class="why"><b>Что сделано и зачем:</b> чат разделён на месячные части, и INSERT сам кладёт сообщение в часть его месяца: ноябрьское — в chat_messages_2026_11, декабрьское — в chat_messages_2026_12 (там же два настоящих сообщения сайта). Сайт пишет и читает одну таблицу chat_messages, а каждая часть остаётся небольшой, сколько бы месяцев ни работал сайт.</p>
+
+<div class="avoid"><h2>4. Пункт 2. Запрос читает только нужную часть</h2>
+<div class="code"><div class="hd">2а · EXPLAIN с условием по дате: сообщения за декабрь 2026</div><pre><span class="k">EXPLAIN</span>
+<span class="k">SELECT</span> id, stream_id, text, sent_at
+<span class="k">FROM</span> chat_messages
+<span class="k">WHERE</span> <span class="h">sent_at &gt;= <span class="s">'2026-12-01'</span> <span class="k">AND</span> sent_at &lt; <span class="s">'2027-01-01'</span></span>;</pre>
+<div class="hd">РЕЗУЛЬТАТ · в плане одна часть</div><pre class="r">                                   QUERY PLAN
+-------------------------------------------------------------------------------------
+ <span class="h">Seq Scan on chat_messages_2026_12 chat_messages</span>  (cost=0.00..1.03 rows=1 width=532)
+   Filter: ((sent_at &gt;= '2026-12-01 00:00:00'::timestamp without time zone)
+            AND (sent_at &lt; '2027-01-01 00:00:00'::timestamp without time zone))</pre></div></div>
+<div class="code"><div class="hd">2б · для сравнения: без условия по дате</div><pre><span class="k">EXPLAIN SELECT</span> id, stream_id, text, sent_at <span class="k">FROM</span> chat_messages;</pre>
+<div class="hd">РЕЗУЛЬТАТ · читаются все три части</div><pre class="r">                                           QUERY PLAN
+------------------------------------------------------------------------------------------------
+ Append  (cost=0.00..25.23 rows=282 width=532)
+   -&gt;  Seq Scan on chat_messages_2026_11 chat_messages_1  (cost=0.00..11.40 rows=140 width=532)
+   -&gt;  Seq Scan on chat_messages_2026_12 chat_messages_2  (cost=0.00..1.02 rows=2 width=532)
+   -&gt;  Seq Scan on chat_messages_2027_01 chat_messages_3  (cost=0.00..11.40 rows=140 width=532)</pre></div>
+<p class="why"><b>Что сделано и зачем:</b> по условию на sent_at PostgreSQL ещё при построении плана отбрасывает лишние части (partition pruning): запрос за декабрь читает только chat_messages_2026_12, а без условия — все три. Когда сообщений станут миллионы, чат эфира будет читать один-два месяца, а не всю историю сайта.</p>
+
+<div class="avoid"><h2>5. Пункт 3. Новая часть таблицы и отсоединение старой</h2>
+<div class="code"><div class="hd">pr10_partitions.sql · 3 · CREATE TABLE … PARTITION OF и ALTER TABLE … DETACH PARTITION (в транзакции)</div><pre><span class="k">BEGIN</span>;
+<span class="c">-- сообщение в ноябре, чтобы в старой части были данные</span>
+<span class="k">INSERT INTO</span> chat_messages (stream_id, viewer_id, text, sent_at)
+<span class="k">VALUES</span> (2, 2, <span class="s">'ПР10: старое сообщение'</span>, <span class="s">'2026-11-28 20:00'</span>);
+
+<span class="c">-- 3а. новая часть на февраль 2027</span>
+<span class="h"><span class="k">CREATE TABLE</span> chat_messages_2027_02 <span class="k">PARTITION OF</span> chat_messages</span>
+    <span class="k">FOR VALUES FROM</span> (<span class="s">'2027-02-01'</span>) <span class="k">TO</span> (<span class="s">'2027-03-01'</span>);
+<span class="c">-- 3б. отсоединяем ноябрь 2026: он больше не часть чата, но остаётся отдельной таблицей (архив)</span>
+<span class="h"><span class="k">ALTER TABLE</span> chat_messages <span class="k">DETACH PARTITION</span> chat_messages_2026_11</span>;
+
+<span class="c">-- 3в. какие части остались (запрос из 1б)</span>
+<span class="c">-- 3г. ноябрьские сообщения: в чате сайта и в архивной таблице</span>
+<span class="k">SELECT</span> <span class="s">'chat_messages (сайт)'</span> <span class="k">AS</span> source, <span class="k">COUNT</span>(*) <span class="k">AS</span> november
+<span class="k">FROM</span> chat_messages <span class="k">WHERE</span> sent_at &lt; <span class="s">'2026-12-01'</span>
+<span class="k">UNION ALL</span>
+<span class="k">SELECT</span> <span class="s">'chat_messages_2026_11 (архив)'</span>, <span class="k">COUNT</span>(*) <span class="k">FROM</span> chat_messages_2026_11;
+<span class="k">ROLLBACK</span>;</pre>
+<div class="hd">РЕЗУЛЬТАТ · CREATE TABLE, ALTER TABLE, затем 3в (3 rows) и 3г (2 rows)</div><pre class="r">CREATE TABLE
+ALTER TABLE
+         part          |                               bounds
+-----------------------+--------------------------------------------------------------------
+ chat_messages_2026_12 | FOR VALUES FROM ('2026-12-01 00:00:00') TO ('2027-01-01 00:00:00')
+ chat_messages_2027_01 | FOR VALUES FROM ('2027-01-01 00:00:00') TO ('2027-02-01 00:00:00')
+ chat_messages_2027_02 | FOR VALUES FROM ('2027-02-01 00:00:00') TO ('2027-03-01 00:00:00')
+
+            source             | november
+-------------------------------+----------
+ chat_messages (сайт)          |        0
+ chat_messages_2026_11 (архив) |        1</pre></div></div>
+<p class="why"><b>Что сделано и зачем:</b> новая часть на будущий месяц добавляется одной командой (сайт делает так же сам, заранее), а старый месяц отсоединяется за миг, без долгого DELETE по всей таблице. Отсоединённый ноябрь пропал из чата сайта, но его сообщения целы в отдельной таблице chat_messages_2026_11: её можно выгрузить в архив или удалить.</p>
+
+<h2>6. Запрос к разделённой таблице в работе: бэкенд и интерфейс</h2>
+<p>Бэкенд — Flask (app.py) с драйвером psycopg2; параметры подключения берутся из переменных окружения (на сервере — файл /etc/streamhub.env). Чат на странице эфира <b>/stream/&lt;id&gt;</b> загружается запросом к <code>/api/chat/&lt;id&gt;</code>. Писать в чат можно только в прямом эфире, поэтому все сообщения эфира лежат между его началом и концом, и запрос ограничен этими датами. Даты и номер эфира передаются параметрами <code>%s</code>, а не вставкой в текст SQL.</p>
+<div class="code"><div class="hd">app.py · подключение к PostgreSQL (пароль скрыт)</div><pre>DB = <span class="k">dict</span>(host=os.environ.get(<span class="s">"DB_HOST"</span>, <span class="s">"localhost"</span>), port=<span class="k">int</span>(os.environ.get(<span class="s">"DB_PORT"</span>, 5432)),
+          dbname=os.environ.get(<span class="s">"DB_NAME"</span>, <span class="s">"streaming_platform"</span>),
+          user=os.environ.get(<span class="s">"DB_USER"</span>, <span class="s">"postgres"</span>),
+          password=os.environ.get(<span class="s">"DB_PASSWORD"</span>, <span class="s">""</span>))  <span class="c"># ********, пароль только из окружения</span></pre></div>
+<div class="code"><div class="hd">app.py · запрос сообщений чата и маршрут /api/chat/&lt;sid&gt; (фрагмент)</div><pre>MSG_SQL = (<span class="s">"SELECT m.id, m.sent_at, m.text, v.username, ... "</span>
+           <span class="s">"FROM chat_messages m JOIN viewers v ON v.id = m.viewer_id "</span>
+           <span class="c"># ПР10: границы эфира по дате — база читает только части чата за месяцы этого эфира</span>
+           <span class="s">"WHERE m.stream_id = %s </span><span class="h"><span class="s">AND m.sent_at BETWEEN %s AND %s</span></span><span class="s"> AND NOT m.deleted AND "</span>)
+
+<span class="k">@app.route</span>(<span class="s">"/api/chat/&lt;int:sid&gt;"</span>)
+<span class="k">def</span> api_chat(sid):
+    s = q(CHAT_STATE, (sid,), one=<span class="k">True</span>)        <span class="c"># эфир: started_at, ended_at, ник стримера ...</span>
+    ...
+    <span class="c"># чат открыт только в прямом эфире, поэтому все сообщения лежат между началом и концом эфира</span>
+    span = (s[<span class="s">"started_at"</span>], s[<span class="s">"ended_at"</span>] <span class="k">or</span> datetime.max)
+    head = (s[<span class="s">"nickname"</span>], s[<span class="s">"streamer_id"</span>], sid) + span
+    <span class="k">if</span> lm <span class="k">is None</span>:  <span class="c"># первая загрузка: последние сообщения (у записи эфира их больше)</span>
+        msgs = q(MSG_SQL + <span class="s">"m.id &gt; 0 ORDER BY m.id DESC LIMIT %s"</span>,
+                 head + (60 <span class="k">if</span> s[<span class="s">"live"</span>] <span class="k">else</span> 300,))[::-1]</pre></div>
+<div class="code"><div class="hd">тот же запрос с параметрами эфира «strim» (id = 2, шёл с 25 ноября по 3 декабря)</div><pre><span class="k">SELECT</span> m.id, m.sent_at::timestamp(0) <span class="k">AS</span> sent_at, v.username, m.text
+<span class="k">FROM</span> chat_messages m <span class="k">JOIN</span> viewers v <span class="k">ON</span> v.id = m.viewer_id
+<span class="k">WHERE</span> m.stream_id = 2
+  <span class="k">AND</span> m.sent_at <span class="k">BETWEEN</span> <span class="s">'2026-11-25 01:19:49.37378'</span> <span class="k">AND</span> <span class="s">'2026-12-03 05:03:08.360842'</span>
+  <span class="k">AND NOT</span> m.deleted
+<span class="k">ORDER BY</span> m.id <span class="k">DESC LIMIT</span> 300;</pre>
+<div class="hd">РЕЗУЛЬТАТ · 1 row</div><pre class="r"> id |       sent_at       | username | text
+----+---------------------+----------+------
+  1 | 2026-12-02 01:18:02 | некита   | .</pre>
+<div class="hd">EXPLAIN этого запроса (сокращено): только ноябрь и декабрь, часть за январь пропущена</div><pre class="r"> Limit  (cost=10.39..10.39 rows=1 width=646)
+   -&gt;  Sort ... -&gt;  Nested Loop  (Join Filter: (v.id = m.viewer_id))
+         -&gt;  Seq Scan on viewers v
+         -&gt;  Materialize -&gt;  Append  (cost=0.14..9.21 rows=2 width=532)
+               -&gt;  <span class="h">Index Scan Backward using chat_messages_2026_11_stream_id_id_idx</span>
+                     <span class="h">on chat_messages_2026_11 m_1</span>
+                     Index Cond: (stream_id = 2)
+               -&gt;  <span class="h">Seq Scan on chat_messages_2026_12 m_2</span>
+                     Filter: ((NOT deleted) AND (sent_at &gt;= '2026-11-25 01:19:49.37378')
+                              AND (sent_at &lt;= '2026-12-03 05:03:08.360842') AND (stream_id = 2))</pre></div>
+<div class="avoid"><img src="img/ui_chat.jpg" style="width:90%"><div class="cap">Сайт streamonetaphub.com, запись эфира «strim» канала alikhan (/stream/2). В «Чате трансляции» то же сообщение, что в результате запроса: «01:18 некита: .» (время 2026-12-02 01:18:02). Ниже — донат этого зрителя, он берётся из другой таблицы (donations).</div></div>
+
+<div class="avoid"><h2>7. Итог</h2>
+<p>Самая быстрорастущая таблица проекта, сообщения чата, разделена на части по месяцам. Сайт сам создаёт части наперёд, а чат эфира читает только месяцы своего эфира, что видно в плане запроса. Старый месяц отсоединяется одной командой и остаётся отдельной таблицей для архива. <b>Следующий шаг:</b> раз в месяц автоматически отсоединять части старше года и выгружать их в архивный файл, чтобы рабочая таблица чата не росла бесконечно.</p></div>
+</body></html>

@@ -92,3 +92,28 @@ UNION ALL
 SELECT 'chat_messages_2026_11 (архив)', COUNT(*)
 FROM chat_messages_2026_11;
 ROLLBACK;
+
+
+-- ===================== Запрос сайта в работе: чат эфира «strim» (/stream/2) =====================
+-- api_chat() в app.py берёт сообщения только между началом и концом эфира.
+-- Эфир шёл с 25 ноября по 3 декабря, поэтому база читает две части: ноябрь и декабрь, январь пропускает.
+SELECT id, started_at, ended_at, title FROM streams WHERE id = 2;
+
+SELECT m.id, m.sent_at::timestamp(0) AS sent_at, v.username, m.text
+FROM chat_messages m
+JOIN viewers v ON v.id = m.viewer_id
+WHERE m.stream_id = 2
+  AND m.sent_at BETWEEN '2026-11-25 01:19:49.37378' AND '2026-12-03 05:03:08.360842'
+  AND NOT m.deleted
+ORDER BY m.id DESC
+LIMIT 300;
+
+EXPLAIN
+SELECT m.id, m.sent_at, v.username, m.text
+FROM chat_messages m
+JOIN viewers v ON v.id = m.viewer_id
+WHERE m.stream_id = 2
+  AND m.sent_at BETWEEN '2026-11-25 01:19:49.37378' AND '2026-12-03 05:03:08.360842'
+  AND NOT m.deleted
+ORDER BY m.id DESC
+LIMIT 300;

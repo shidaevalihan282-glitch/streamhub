@@ -1,0 +1,32 @@
+Copyright (c) 2026 Шидаев Алихан. Все права защищены.
+
+Исходный код, тексты, переводы и другие материалы этого репозитория (StreamHub,
+streamonetaphub.com) защищены авторским правом и принадлежат автору.
+
+Репозиторий открыт только для просмотра. Без письменного разрешения автора
+запрещено:
+  - копировать, изменять, распространять и публиковать эти материалы
+    полностью или частично;
+  - использовать их в своих проектах, сайтах и сервисах;
+  - использовать их в коммерческих целях, в том числе продавать, сдавать
+    в аренду или размещать как платный сервис.
+
+Право смотреть код и делать копию (fork) внутри самого GitHub, которое даёт
+пользовательское соглашение GitHub, не даёт права использовать код за его
+пределами.
+
+За разрешением обращайтесь к автору через GitHub:
+https://github.com/shidaevalihan282-glitch
+
+Исключение: файл static/hls.min.js — сторонняя библиотека hls.js
+(https://github.com/video-dev/hls.js), она распространяется под своей лицензией
+Apache License 2.0, и это ограничение на неё не действует.
+
+---
+
+Copyright (c) 2026 Shidaev Alikhan. All rights reserved.
+
+This repository is published for viewing only. No permission is granted to copy,
+modify, distribute, or use any part of it, including for commercial purposes,
+without the author's prior written consent. The file static/hls.min.js is the
+third-party hls.js library and remains under its own Apache License 2.0.

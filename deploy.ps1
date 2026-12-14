@@ -42,7 +42,8 @@ if (-not $NoStatic) {
 $sh = [IO.File]::ReadAllText("$root\deploy\remote-deploy.sh").Replace("`r`n", "`n")
 [IO.File]::WriteAllText("$pkg\remote-deploy.sh", $sh, (New-Object Text.UTF8Encoding $false))
 $tar = Join-Path $tmp "pkg.tar.gz"
-tar -czf $tar -C $pkg .
+# tar из Windows: tar из Git Bash принимает «C:» в пути за адрес удалённого компьютера
+& "$env:SystemRoot\System32\tar.exe" -czf $tar -C $pkg .
 if ($LASTEXITCODE -ne 0) { Say "не удалось упаковать файлы" Red; exit 1 }
 Say ("пакет готов: {0:N0} КБ" -f ((Get-Item $tar).Length / 1KB))
 

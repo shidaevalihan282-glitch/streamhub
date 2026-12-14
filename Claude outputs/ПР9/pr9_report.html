@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<title>Шидаев_Алихан_14-12-2026</title>
+<style>
+@page { size: A4; margin: 14mm 14mm 16mm; }
+body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.5pt; color: #111; line-height: 1.38; margin: 0; }
+h1 { font-size: 17pt; margin: 0 0 2px; }
+.sub { color: #444; font-size: 9.5pt; margin-bottom: 10px; }
+h2 { font-size: 13pt; color: #1f3a68; margin: 14px 0 6px; border-bottom: 1px solid #d5dbe5; padding-bottom: 2px; }
+table.t { border-collapse: collapse; width: 100%; font-size: 9.5pt; }
+table.t th, table.t td { border: 1px solid #c8ced8; padding: 3px 7px; text-align: left; vertical-align: top; }
+table.t th { background: #eef1f6; }
+.code { background: #1e1f22; color: #d6d6d6; border-radius: 5px; font: 8.6pt/1.35 Consolas, monospace; margin: 6px 0; overflow: hidden; break-inside: avoid; }
+.code .hd { background: #2b2d30; color: #9aa0a6; font: 8pt Consolas, monospace; padding: 4px 10px; }
+.code pre { margin: 0; padding: 7px 10px; white-space: pre; }
+.code pre.r { font-size: 7.9pt; }
+.k { color: #6fa8ff; } .s { color: #8fd18f; } .c { color: #7f8790; } .h { background: #3a3320; } .e { color: #ff8f8f; }
+img { width: 100%; border: 1px solid #c8ced8; border-radius: 4px; }
+.cap { font-size: 8.8pt; color: #555; margin: 2px 0 8px; }
+.avoid { break-inside: avoid; }
+.why { background: #f3f6fb; border-left: 3px solid #1f3a68; padding: 4px 9px; margin: 6px 0 4px; }
+p { margin: 5px 0; }
+code { font-family: Consolas, monospace; font-size: 9pt; }
+</style></head><body>
+
+<h1>ПМ01: Практическая работа №9. Создание и управление представлениями (VIEW)</h1>
+<div class="sub">Шидаев Алихан, группа ПО2506 · Проект StreamHub — стриминговая платформа (PostgreSQL, Flask), сайт streamonetaphub.com</div>
+
+<h2>1. Что изменилось в проекте</h2>
+<table class="t">
+<tr><th>Изменение после отчёта №7</th><th style="width:70px">Статус</th></tr>
+<tr><td>В базе три представления: <b>v_donation_feed</b> (соединение 4 таблиц), <b>v_channel_settings</b> (одна таблица, изменение данных), <b>mv_category_stats</b> (материализованное). Сайт создаёт их сам при запуске (функция <code>setup()</code> в app.py), как и таблицы.</td><td>готово</td></tr>
+<tr><td>Бэкенд читает представления вместо длинных запросов: топ донатеров на странице «О канале», последние донаты в Студии. Настройки чата, команды <code>/slow</code>, <code>/followers</code> и описание канала сохраняются через <code>UPDATE v_channel_settings</code>.</td><td>готово</td></tr>
+<tr><td>В админке новый блок «Статистика категорий» из <b>mv_category_stats</b> с кнопкой «Обновить» (REFRESH MATERIALIZED VIEW CONCURRENTLY).</td><td>готово</td></tr>
+<tr><td>Роль <b>streamhub_reader</b>: может только читать два представления, к таблицам доступа нет. Всё выложено на сайт streamonetaphub.com.</td><td>готово</td></tr>
+</table>
+
+<h2>2. Представления проекта</h2>
+<table class="t">
+<tr><th style="width:21%">Представление</th><th style="width:20%">Вид</th><th>Что внутри</th><th style="width:27%">Где используется</th></tr>
+<tr><td><code>v_donation_feed</code></td><td>VIEW, соединение таблиц</td><td>donations + viewers + streams + streamers: сумма, сообщение, кто задонатил, эфир, стример</td><td>страница «О канале», Студия → «Последние донаты»</td></tr>
+<tr><td><code>v_channel_settings</code></td><td>VIEW по одной таблице, обновляемое</td><td>id, ник, описание, медленный режим, «только подписчики» из streamers — без password_hash и key_nonce</td><td>Студия → «Режимы чата», команды чата, Настройки → «О канале»</td></tr>
+<tr><td><code>mv_category_stats</code></td><td>MATERIALIZED VIEW</td><td>по категории: эфиры, стримеры, просмотры, лучший пик, донаты, время пересчёта</td><td>Админка → «Статистика категорий»</td></tr>
+</table>
+<p>Все запросы выполнены в базе <b>streaming_platform</b> на сервере streamonetaphub.com, файлы <code>pr9_views.sql</code> (от пользователя сайта, владельца таблиц) и <code>pr9_role.sql</code> (от администратора СУБД postgres). Изменения для проверки сделаны внутри транзакций и отменены через ROLLBACK, настоящие данные сайта не изменились.</p>
+
+<div class="avoid"><h2>3. Пункт 1. Представление скрывает запрос с соединением таблиц</h2>
+<div class="code"><div class="hd">pr9_views.sql · 1 · CREATE VIEW с JOIN</div><pre><span class="k">CREATE OR REPLACE VIEW</span> v_donation_feed <span class="k">AS</span>
+<span class="k">SELECT</span> d.id, d.created_at, d.amount, d.message,
+       v.id  <span class="k">AS</span> viewer_id,   v.username  <span class="k">AS</span> donor,
+       s.id  <span class="k">AS</span> stream_id,   s.title     <span class="k">AS</span> stream_title,
+       st.id <span class="k">AS</span> streamer_id, st.nickname <span class="k">AS</span> streamer
+<span class="k">FROM</span> donations d
+<span class="h"><span class="k">JOIN</span> viewers   v  <span class="k">ON</span> v.id  = d.viewer_id</span>
+<span class="h"><span class="k">JOIN</span> streams   s  <span class="k">ON</span> s.id  = d.stream_id</span>
+<span class="h"><span class="k">JOIN</span> streamers st <span class="k">ON</span> st.id = s.streamer_id</span>;
+<span class="c">-- результат: CREATE VIEW</span></pre></div></div>
+<div class="code"><div class="hd">1а · SELECT из представления, как из таблицы · последние донаты на канале alikhan</div><pre><span class="k">SELECT</span> created_at::timestamp(0) <span class="k">AS</span> created_at, donor, amount, stream_title
+<span class="k">FROM</span> v_donation_feed <span class="k">WHERE</span> streamer = <span class="s">'alikhan'</span> <span class="k">ORDER BY</span> created_at <span class="k">DESC LIMIT</span> 10;</pre>
+<div class="hd">РЕЗУЛЬТАТ · 1 row</div><pre class="r">     created_at      | donor  |  amount   | stream_title
+---------------------+--------+-----------+--------------
+ 2026-12-02 01:18:15 | некита | 100000.00 | strim</pre></div>
+<div class="code"><div class="hd">1б · этот же запрос выполняет сайт на странице «О канале» (топ донатеров)</div><pre><span class="k">SELECT</span> donor <span class="k">AS</span> username, <span class="k">SUM</span>(amount) <span class="k">AS</span> total
+<span class="k">FROM</span> v_donation_feed <span class="k">WHERE</span> streamer_id = 2
+<span class="k">GROUP BY</span> viewer_id, donor <span class="k">ORDER BY</span> total <span class="k">DESC LIMIT</span> 5;</pre>
+<div class="hd">РЕЗУЛЬТАТ · 1 row</div><pre class="r"> username |   total
+----------+-----------
+ некита   | 100000.00</pre></div>
+<p class="why"><b>Что сделано и зачем:</b> соединение четырёх таблиц хранится в базе один раз под именем v_donation_feed. Страница канала и Студия читают его как одну таблицу, поэтому запросы в бэкенде стали короче, и одинаковые JOIN больше не повторяются в разных местах кода.</p>
+
+<div class="avoid"><h2>4. Пункт 2. Изменение данных через представление</h2>
+<div class="code"><div class="hd">pr9_views.sql · 2 · CREATE VIEW по одной таблице и UPDATE через него (в транзакции)</div><pre><span class="k">CREATE OR REPLACE VIEW</span> v_channel_settings <span class="k">AS</span>
+<span class="k">SELECT</span> id, nickname, bio, slow_mode, followers_only
+<span class="k">FROM</span> streamers;                                       <span class="c">-- без password_hash и key_nonce</span>
+
+<span class="k">BEGIN</span>;
+<span class="c">-- 2а. было</span>
+<span class="k">SELECT</span> id, nickname, slow_mode, followers_only <span class="k">FROM</span> v_channel_settings <span class="k">WHERE</span> nickname = <span class="s">'alikhan'</span>;
+<span class="c">-- 2б. меняем через представление</span>
+<span class="h"><span class="k">UPDATE</span> v_channel_settings <span class="k">SET</span> slow_mode = 10, followers_only = 60 <span class="k">WHERE</span> nickname = <span class="s">'alikhan'</span>;</span>
+<span class="c">-- 2в. смотрим саму таблицу</span>
+<span class="k">SELECT</span> id, nickname, slow_mode, followers_only <span class="k">FROM</span> streamers <span class="k">WHERE</span> nickname = <span class="s">'alikhan'</span>;
+<span class="k">ROLLBACK</span>;
+<span class="c">-- 2г. пароля в представлении нет</span>
+<span class="k">UPDATE</span> v_channel_settings <span class="k">SET</span> password_hash = <span class="s">'x'</span> <span class="k">WHERE</span> id = 2;</pre>
+<div class="hd">РЕЗУЛЬТАТ</div><pre class="r"><span class="c">-- 2а. было (представление)</span>
+ id | nickname | slow_mode | followers_only
+----+----------+-----------+----------------
+  2 | alikhan  |         0 |
+<span class="c">-- 2б.</span> UPDATE 1
+<span class="c">-- 2в. стало (сама таблица streamers)</span>
+ id | nickname | slow_mode | followers_only
+----+----------+-----------+----------------
+  2 | alikhan  |        10 |             60
+<span class="c">-- 2г.</span>
+<span class="e">ERROR:  column "password_hash" of relation "v_channel_settings" does not exist</span></pre></div></div>
+<p class="why"><b>Что сделано и зачем:</b> представление по одной таблице PostgreSQL позволяет изменять, и UPDATE через него меняет саму таблицу streamers. Студия сохраняет настройки чата и описание канала через это представление, а пароль и ключ потока через него нельзя ни прочитать, ни изменить.</p>
+
+<div class="avoid"><h2>5. Пункт 3. Представление с сохранённым результатом и его обновление</h2>
+<div class="code"><div class="hd">pr9_views.sql · 3 · CREATE MATERIALIZED VIEW и REFRESH</div><pre><span class="k">CREATE MATERIALIZED VIEW IF NOT EXISTS</span> mv_category_stats <span class="k">AS</span>
+<span class="k">SELECT</span> c.id <span class="k">AS</span> category_id, c.name <span class="k">AS</span> category,
+       <span class="k">COUNT</span>(s.id) <span class="k">AS</span> streams, <span class="k">COUNT</span>(<span class="k">DISTINCT</span> s.streamer_id) <span class="k">AS</span> streamers,
+       <span class="k">COALESCE</span>(<span class="k">SUM</span>(s.views), 0) <span class="k">AS</span> views, <span class="k">COALESCE</span>(<span class="k">MAX</span>(s.peak_viewers), 0) <span class="k">AS</span> best_peak,
+       <span class="k">COALESCE</span>((<span class="k">SELECT SUM</span>(d.amount) <span class="k">FROM</span> donations d <span class="k">JOIN</span> streams s2 <span class="k">ON</span> s2.id = d.stream_id
+                  <span class="k">WHERE</span> s2.category_id = c.id), 0) <span class="k">AS</span> donations,
+       clock_timestamp() <span class="k">AS</span> refreshed_at                    <span class="c">-- время пересчёта</span>
+<span class="k">FROM</span> categories c <span class="k">LEFT JOIN</span> streams s <span class="k">ON</span> s.category_id = c.id
+<span class="k">GROUP BY</span> c.id, c.name;
+<span class="k">CREATE UNIQUE INDEX IF NOT EXISTS</span> mv_category_stats_id <span class="k">ON</span> mv_category_stats (category_id);
+
+<span class="h"><span class="k">REFRESH MATERIALIZED VIEW CONCURRENTLY</span> mv_category_stats;</span>                 <span class="c">-- 3а</span>
+<span class="k">SELECT</span> category, streams, streamers, views, best_peak, donations, refreshed_at::timestamp(0)
+<span class="k">FROM</span> mv_category_stats <span class="k">WHERE</span> streams &gt; 0 <span class="k">ORDER BY</span> views <span class="k">DESC</span>, category;</pre>
+<div class="hd">РЕЗУЛЬТАТ 3а · 2 rows (в остальных категориях эфиров пока нет)</div><pre class="r">   category   | streams | streamers | views | best_peak | donations |    refreshed_at
+--------------+---------+-----------+-------+-----------+-----------+---------------------
+ Apex Legends |       3 |         2 |    42 |        27 | 100000.00 | 2026-12-14 09:29:14
+ CS2          |       7 |         1 |    33 |        11 | 100000.00 | 2026-12-14 09:29:14</pre></div></div>
+<div class="code"><div class="hd">3б · данные изменились, а сохранённый результат — только после REFRESH (в транзакции)</div><pre><span class="k">BEGIN</span>;
+<span class="k">INSERT INTO</span> donations (stream_id, viewer_id, amount, message)
+<span class="k">VALUES</span> ((<span class="k">SELECT</span> s.id <span class="k">FROM</span> streams s <span class="k">JOIN</span> categories c <span class="k">ON</span> c.id = s.category_id
+          <span class="k">WHERE</span> c.name = <span class="s">'CS2'</span> <span class="k">ORDER BY</span> s.id <span class="k">LIMIT</span> 1),
+        (<span class="k">SELECT</span> id <span class="k">FROM</span> viewers <span class="k">WHERE</span> username = <span class="s">'alikhan'</span>), 5000, <span class="s">'ПР9: проверка REFRESH'</span>);
+<span class="k">SELECT</span> <span class="s">'до REFRESH'</span> <span class="k">AS</span> moment, category, donations, refreshed_at::timestamp(3)
+<span class="k">FROM</span> mv_category_stats <span class="k">WHERE</span> category = <span class="s">'CS2'</span>;
+<span class="h"><span class="k">REFRESH MATERIALIZED VIEW</span> mv_category_stats;</span>
+<span class="k">SELECT</span> <span class="s">'после REFRESH'</span> <span class="k">AS</span> moment, category, donations, refreshed_at::timestamp(3)
+<span class="k">FROM</span> mv_category_stats <span class="k">WHERE</span> category = <span class="s">'CS2'</span>;
+<span class="k">ROLLBACK</span>;</pre>
+<div class="hd">РЕЗУЛЬТАТ 3б</div><pre class="r">   moment      | category | donations |      refreshed_at
+---------------+----------+-----------+-------------------------
+ до REFRESH    | CS2      | 100000.00 | 2026-12-14 09:29:14.471
+ после REFRESH | CS2      | 105000.00 | 2026-12-14 09:29:14.554</pre></div>
+<p class="why"><b>Что сделано и зачем:</b> статистика по всем категориям требует соединения и подсчёта по всем эфирам и донатам. Материализованное представление хранит готовый результат, поэтому админка читает его сразу. Новый донат на 5000 ₸ появился в статистике только после REFRESH; в админке это кнопка «Обновить». CONCURRENTLY с уникальным индексом позволяет сайту читать старые данные, пока идёт пересчёт.</p>
+
+<div class="avoid"><h2>6. Пункт 4. Роль, которая может только читать представление</h2>
+<div class="code"><div class="hd">pr9_role.sql · 4 · выполняется от postgres</div><pre><span class="k">CREATE ROLE</span> streamhub_reader <span class="k">NOLOGIN</span>;                                       <span class="c">-- 4а</span>
+<span class="k">GRANT USAGE ON SCHEMA</span> public <span class="k">TO</span> streamhub_reader;                           <span class="c">-- 4б</span>
+<span class="h"><span class="k">GRANT SELECT ON</span> v_donation_feed, v_channel_settings <span class="k">TO</span> streamhub_reader;</span>
+<span class="k">SELECT</span> grantee, table_name, privilege_type                                   <span class="c">-- 4в</span>
+<span class="k">FROM</span> information_schema.role_table_grants <span class="k">WHERE</span> grantee = <span class="s">'streamhub_reader'</span>;
+
+<span class="k">SET ROLE</span> streamhub_reader;                                                   <span class="c">-- 4г. проверка</span>
+<span class="k">SELECT</span> created_at::timestamp(0), donor, amount, stream_title
+<span class="k">FROM</span> v_donation_feed <span class="k">ORDER BY</span> created_at <span class="k">DESC LIMIT</span> 3;                     <span class="c">-- представление</span>
+<span class="k">SELECT</span> username, email <span class="k">FROM</span> viewers <span class="k">LIMIT</span> 1;                                 <span class="c">-- таблица</span>
+<span class="k">SELECT</span> * <span class="k">FROM</span> donations <span class="k">LIMIT</span> 1;                                              <span class="c">-- таблица</span>
+<span class="k">UPDATE</span> v_channel_settings <span class="k">SET</span> slow_mode = 0 <span class="k">WHERE</span> id = 2;                     <span class="c">-- изменение</span>
+<span class="k">RESET ROLE</span>;</pre>
+<div class="hd">РЕЗУЛЬТАТ</div><pre class="r">CREATE ROLE
+GRANT
+GRANT
+<span class="c">-- 4в. права роли</span>
+     grantee      |     table_name     | privilege_type
+------------------+--------------------+----------------
+ streamhub_reader | v_donation_feed    | SELECT
+ streamhub_reader | v_channel_settings | SELECT
+<span class="c">-- 4г. представление читается</span>
+     created_at      |  donor  |  amount   | stream_title
+---------------------+---------+-----------+--------------
+ 2026-12-04 18:37:38 | alikhan | 100000.00 | Рол
+ 2026-12-02 01:18:15 | некита  | 100000.00 | strim
+<span class="c">-- таблицы и изменение — нет</span>
+<span class="e">ERROR:  permission denied for table viewers
+ERROR:  permission denied for table donations
+ERROR:  permission denied for view v_channel_settings</span></pre></div></div>
+<p class="why"><b>Что сделано и зачем:</b> роль для отчётов видит донаты и настройки каналов только через представления. Таблицы с почтами и хэшами паролей ей недоступны, а изменять данные она не может даже через обновляемое представление, потому что у неё есть только SELECT.</p>
+
+<h2>7. Представление в работе: бэкенд и интерфейс</h2>
+<p>Бэкенд — Flask (app.py) с драйвером psycopg2; параметры подключения берутся из переменных окружения (на сервере — файл /etc/streamhub.env). Сайт сам создаёт представления при запуске и читает <b>v_donation_feed</b> на странице канала <b>/u/&lt;ник&gt;/about</b>. Ник канала берётся из адреса страницы, но в SQL передаётся не он, а id стримера отдельным параметром <code>%s</code>, поэтому SQL-инъекция невозможна.</p>
+<div class="code"><div class="hd">app.py · подключение к PostgreSQL (пароль скрыт)</div><pre>DB = <span class="k">dict</span>(host=os.environ.get(<span class="s">"DB_HOST"</span>, <span class="s">"localhost"</span>), port=<span class="k">int</span>(os.environ.get(<span class="s">"DB_PORT"</span>, 5432)),
+          dbname=os.environ.get(<span class="s">"DB_NAME"</span>, <span class="s">"streaming_platform"</span>),
+          user=os.environ.get(<span class="s">"DB_USER"</span>, <span class="s">"postgres"</span>),
+          password=os.environ.get(<span class="s">"DB_PASSWORD"</span>, <span class="s">""</span>))  <span class="c"># ********, пароль только из окружения</span></pre></div>
+<div class="code"><div class="hd">app.py · создание представлений при запуске и маршрут /u/&lt;name&gt;/about</div><pre><span class="k">def</span> setup():
+    ...
+    migrate(V_DONATION_FEED)       <span class="c"># CREATE OR REPLACE VIEW v_donation_feed ... (пункт 1)</span>
+    migrate(V_CHANNEL_SETTINGS)    <span class="c"># CREATE OR REPLACE VIEW v_channel_settings ... (пункт 2)</span>
+    migrate(MV_CATEGORY_STATS)     <span class="c"># CREATE MATERIALIZED VIEW IF NOT EXISTS ... (пункт 3)</span>
+    migrate(<span class="s">"CREATE UNIQUE INDEX IF NOT EXISTS mv_category_stats_id "</span>
+            <span class="s">"ON mv_category_stats (category_id)"</span>)
+
+<span class="k">@app.route</span>(<span class="s">"/u/&lt;name&gt;/about"</span>)
+<span class="k">def</span> channel_about(name):
+    st, following, live = channel_data(name)
+    <span class="c"># ПР9: топ донатеров из представления v_donation_feed (соединение таблиц внутри него)</span>
+    top = q(<span class="s">"""SELECT donor AS username, SUM(amount) AS total
+               FROM v_donation_feed
+               WHERE streamer_id = %s
+               GROUP BY viewer_id, donor ORDER BY total DESC LIMIT 5"""</span>, (st[<span class="s">"id"</span>],))
+    <span class="k">return</span> render_template(<span class="s">"channel.html"</span>, tab=<span class="s">"about"</span>, st=st, following=following,
+                           live=live, past=[], top=top)</pre></div>
+<div class="code"><div class="hd">app.py · Студия сохраняет режимы чата через обновляемое представление (пункт 2)</div><pre>    <span class="c"># ПР9: изменение данных через представление по одной таблице (без пароля и ключа потока)</span>
+    q(<span class="s">"UPDATE v_channel_settings SET slow_mode = %s, followers_only = %s WHERE id = %s"</span>,
+      (slow, fo_val, u[<span class="s">"id"</span>]))</pre></div>
+<div class="avoid"><img src="img/ui_about.jpg" style="width:90%"><div class="cap">Сайт streamonetaphub.com, канал alikhan → «О канале». Блок «Кто больше всех поддержал» построен запросом к v_donation_feed: «1. некита — 100 000 ₸», как в результате запроса 1б.</div></div>
+
+<div class="avoid"><h2>8. Итог</h2>
+<p>В проекте три представления: обычное с соединением таблиц, обновляемое по одной таблице и материализованное с обновлением по кнопке, плюс роль только для чтения. Сайт создаёт их сам и пользуется ими на страницах канала, в Студии и в админке. <b>Следующий шаг:</b> выдать роли streamhub_reader вход (LOGIN) с отдельным паролем, чтобы подключаться ею в DataGrip для отчётов, и обновлять mv_category_stats автоматически раз в час.</p></div>
+</body></html>

@@ -1,0 +1,6 @@
+# /etc/cron.d/streamhub-backup — ПР12: резервная копия базы StreamHub по расписанию.
+# Каждый день в 03:30 по UTC (08:30 по Астане), когда на сайте меньше всего зрителей.
+# Копия: pg_dump -Fc, имя с датой. Копии старше 14 дней удаляются, на сервере лежат последние 14–15.
+# В crontab знак % особый, поэтому в date он записан как \%.
+SHELL=/bin/bash
+30 3 * * * postgres pg_dump -Fc -f /var/backups/streamhub/streaming_platform_$(date +\%F).dump streaming_platform && find /var/backups/streamhub -name 'streaming_platform_*.dump' -mtime +14 -delete

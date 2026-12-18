@@ -13,6 +13,8 @@ KEEP=10                                   # сколько резервных к
 TS=$(date +%Y%m%d-%H%M%S)
 BACKUP="$APP/backups/$TS"
 HEALTH_URL=http://127.0.0.1:8000/
+# файлы сайта в static/ (кроме папок categories, avatars и covers); загрузки пользователей деплой не трогает
+STATIC_FILES="hls.min.js default_cover.png icon-180.png icon-192.png icon-512.png"
 
 say() { echo "[deploy] $*"; }
 
@@ -44,14 +46,14 @@ mkdir -p "$BACKUP"
 cp -p "$APP/app.py" "$APP/requirements.txt" "$BACKUP/"
 [ -f "$APP/translations.py" ] && cp -p "$APP/translations.py" "$BACKUP/"
 [ -d "$APP/static/categories" ] && cp -rp "$APP/static/categories" "$BACKUP/"
-for f in hls.min.js default_cover.png; do [ -f "$APP/static/$f" ] && cp -p "$APP/static/$f" "$BACKUP/"; done
+for f in $STATIC_FILES; do if [ -f "$APP/static/$f" ]; then cp -p "$APP/static/$f" "$BACKUP/"; fi; done
 
 rollback() {
   say "ОШИБКА: возвращаю версию из $BACKUP"
   cp -p "$BACKUP/app.py" "$BACKUP/requirements.txt" "$APP/"
   [ -f "$BACKUP/translations.py" ] && cp -p "$BACKUP/translations.py" "$APP/"
   [ -d "$BACKUP/categories" ] && cp -rp "$BACKUP/categories/." "$APP/static/categories/"
-  for f in hls.min.js default_cover.png; do [ -f "$BACKUP/$f" ] && cp -p "$BACKUP/$f" "$APP/static/"; done
+  for f in $STATIC_FILES; do if [ -f "$BACKUP/$f" ]; then cp -p "$BACKUP/$f" "$APP/static/"; fi; done
   chown -R www-data:www-data "$APP/app.py" "$APP/requirements.txt" "$APP/static"
   systemctl restart "$SERVICE" || true
   sleep 3
@@ -71,7 +73,7 @@ cp "$SRC/requirements.txt" "$APP/requirements.txt"
 if [ -d "$SRC/static" ]; then
   mkdir -p "$APP/static/categories"
   [ -d "$SRC/static/categories" ] && cp -r "$SRC/static/categories/." "$APP/static/categories/"
-  for f in hls.min.js default_cover.png; do [ -f "$SRC/static/$f" ] && cp "$SRC/static/$f" "$APP/static/$f"; done
+  for f in $STATIC_FILES; do if [ -f "$SRC/static/$f" ]; then cp "$SRC/static/$f" "$APP/static/$f"; fi; done
 fi
 chown -R www-data:www-data "$APP/app.py" "$APP/requirements.txt" "$APP/static"
 

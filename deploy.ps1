@@ -1,7 +1,7 @@
 ﻿# Автодеплой StreamHub на сервер одной командой:   .\deploy.ps1
 # Что делает:
 #   1) проверяет синтаксис app.py у тебя на компьютере;
-#   2) упаковывает app.py, translations.py, requirements.txt и статику сайта (категории, hls.min.js, обложка по умолчанию);
+#   2) упаковывает app.py, translations.py, requirements.txt и статику сайта (категории, hls.min.js, обложка, значки);
 #   3) отправляет на сервер и запускает deploy/remote-deploy.sh: резервная копия -> замена -> перезапуск
 #      -> проверка, что сайт отвечает; при ошибке сам возвращает прошлую версию;
 #   4) проверяет https://streamonetaphub.com снаружи.
@@ -34,7 +34,7 @@ Copy-Item "$root\app.py", "$root\translations.py", "$root\requirements.txt" $pkg
 if (-not $NoStatic) {
     New-Item -ItemType Directory -Force "$pkg\static" | Out-Null
     if (Test-Path "$root\static\categories") { Copy-Item "$root\static\categories" "$pkg\static\" -Recurse }
-    foreach ($f in "hls.min.js", "default_cover.png") {
+    foreach ($f in "hls.min.js", "default_cover.png", "icon-180.png", "icon-192.png", "icon-512.png") {
         if (Test-Path "$root\static\$f") { Copy-Item "$root\static\$f" "$pkg\static\" }
     }
 }

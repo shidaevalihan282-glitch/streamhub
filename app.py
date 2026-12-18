@@ -406,7 +406,7 @@ def setup():
         DB = dict(DB, user=os.environ["DB_ADMIN_USER"], password=os.environ.get("DB_ADMIN_PASSWORD", ""))
         _reset_pool()
     try:
-        _setup()
+        _setup(); _setup_more()  # noqa: E702  доработки базы, см. _setup_more() ниже (строки здесь не сдвигаем)
     finally:
         if DB is not app_db:
             DB = app_db
@@ -760,8 +760,8 @@ def chat_role(s, a):
         return "guest"
     if a["sid"] == s["streamer_id"]:
         return "streamer"
-    if q("SELECT 1 FROM moderators WHERE streamer_id = %s AND viewer_id = %s", (s["streamer_id"], a["vid"]), one=True):
-        return "mod"
+    if a["vid"] in ADMIN_IDS or q("SELECT 1 FROM moderators WHERE streamer_id = %s AND viewer_id = %s", (s["streamer_id"], a["vid"]), one=True):
+        return "mod"  # админ сайта модерирует любой чат
     return "viewer"
 
 
@@ -805,12 +805,12 @@ def category(cid):
 
 @app.route("/search")
 def search():
-    t = request.args.get("q", "").strip()
-    like = f"%{t}%"
+    t = request.args.get("q", "").strip()[:100]
+    like = "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"  # % и _ ищем как обычные буквы
     people = q(SIDE_SQL.format(src="streamers st") + "WHERE st.nickname ILIKE %s ORDER BY (s.id IS NULL), st.nickname LIMIT 20",
                (like,)) if t else []
     return render_template("list.html", head=T("Результаты по запросу «{t}»", t=t) if t else T("Поиск"), people=people,
-                           cl=[c for c in cat_rows() if t.lower() in c["name"].lower()] if t else [],
+                           cl=[c for c in cat_rows() if t.lower() in (c["name"] + "\n" + T(c["name"])).lower()] if t else [],
                            live=q(STREAMS_SQL + "s.ended_at IS NULL AND s.title ILIKE %s ORDER BY viewers DESC", (like,)) if t else [],
                            past=q(STREAMS_SQL + "s.ended_at IS NOT NULL AND s.title ILIKE %s ORDER BY s.ended_at DESC LIMIT 12", (like,)) if t else [],
                            empty=T("Ничего не найдено. Попробуй другой запрос.") if t else T("Введи название канала, категории или стрима."))
@@ -821,7 +821,7 @@ def following():
     a = account()
     if not a:
         flash(T("Войди в аккаунт, чтобы увидеть подписки"), "err")
-        return redirect(url_for("login"))
+        return to_login()
     live = q(STREAMS_SQL + "s.ended_at IS NULL AND st.id IN (SELECT streamer_id FROM follows WHERE viewer_id = %s) "
              "ORDER BY viewers DESC", (a["vid"],))
     chans = q("""SELECT st.id, st.nickname, st.avatar, f.followed_at,
@@ -903,9 +903,12 @@ def register():
                  SELECT v.id AS vid, s.id AS sid FROM v, s""",
               (name, h, name, h), one=True)
         session["user"] = dict(name=name, vid=r["vid"], sid=r["sid"])
-        return redirect(url_for("home"))
-    return render_template("auth.html", title=T("Регистрация"), reg=True,
-                           hint=T('Уже есть аккаунт?') + ' <a href="/login" style="color:var(--accent)">' + T('Войти') + '</a>')
+        session["sv"], session.permanent = 0, True
+        return redirect(safe_next(request.form.get("next")) or url_for("home"))
+    nxt = safe_next(request.args.get("next")) or safe_next(request.referrer) or ""
+    return render_template("auth.html", title=T("Регистрация"), reg=True, nxt=nxt,
+                           hint=T('Уже есть аккаунт?') + ' <a href="/login' + ('?next=' + urllib.parse.quote(nxt) if nxt else '') +
+                           '" style="color:var(--accent)">' + T('Войти') + '</a>')
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -913,6 +916,11 @@ def login():
     if request.method == "POST":
         name = request.form.get("name", "").strip()
         pw = request.form.get("password", "")
+        nxt = safe_next(request.form.get("next"))
+        back = url_for("login", next=nxt) if nxt else url_for("login")
+        if login_blocked(name):
+            flash(T("Слишком много неудачных попыток входа. Подожди 10 минут и попробуй снова."), "err")
+            return redirect(back)
         v = q("SELECT id, username AS name, password_hash FROM viewers WHERE LOWER(username) = LOWER(%s)",
               (name,), one=True)
         st = q("SELECT id, nickname AS name, password_hash FROM streamers WHERE LOWER(nickname) = LOWER(%s)",
@@ -920,8 +928,10 @@ def login():
         rows = [r for r in (v, st) if r]
         ok = next((r for r in rows if check_password_hash(r["password_hash"], pw)), None)
         if not ok:
+            login_failed(name)
             flash(T("Неверный логин или пароль"), "err")
-            return redirect(url_for("login"))
+            return redirect(back)
+        login_ok(name)
         # старые аккаунты, где есть только одна роль, дополняем второй
         if not v:
             v = q("INSERT INTO viewers (username, password_hash) VALUES (%s, %s) RETURNING id",
@@ -930,9 +940,12 @@ def login():
             st = q("INSERT INTO streamers (nickname, password_hash) VALUES (%s, %s) RETURNING id",
                    (ok["name"], ok["password_hash"]), one=True)
         session["user"] = dict(name=ok["name"], vid=v["id"], sid=st["id"])
-        return redirect(url_for("home"))
-    return render_template("auth.html", title=T("Войти"), reg=False,
-                           hint=T('Нет аккаунта?') + ' <a href="/register" style="color:var(--accent)">' + T('Зарегистрируйся') + '</a>')
+        session["sv"], session.permanent = session_version(v["id"]) or 0, True  # вход помнится 30 дней
+        return redirect(nxt or url_for("home"))
+    nxt = safe_next(request.args.get("next")) or safe_next(request.referrer) or ""
+    return render_template("auth.html", title=T("Войти"), reg=False, nxt=nxt,
+                           hint=T('Нет аккаунта?') + ' <a href="/register' + ('?next=' + urllib.parse.quote(nxt) if nxt else '') +
+                           '" style="color:var(--accent)">' + T('Зарегистрируйся') + '</a>')
 
 
 @app.route("/logout")
@@ -1128,9 +1141,10 @@ def api_chat(sid):
     return jsonify(
         live=bool(s["live"]), viewers=s["viewers"], slow=s["slow_mode"], fo=s["followers_only"], role=chat_role(s, a),
         mm=max([lm or 0] + [r["id"] for r in msgs]), dm=max([ld or 0] + [r["id"] for r in dons]), dels=dels,
-        msgs=[dict(id=r["id"], t=r["sent_at"].strftime("%H:%M"), ts=r["sent_at"].timestamp(), u=r["username"],
+        # ts: секунды Unix, по ним браузер пишет время по часам зрителя; t: запасной вариант по часам сервера
+        msgs=[dict(id=r["id"], t=r["sent_at"].strftime("%H:%M"), ts=epoch(r["sent_at"]), u=r["username"],
                    x=r["text"], b=badges(r)) for r in msgs],
-        dons=[dict(id=r["id"], t=r["created_at"].strftime("%H:%M"), ts=r["created_at"].timestamp(), u=r["username"],
+        dons=[dict(id=r["id"], t=r["created_at"].strftime("%H:%M"), ts=epoch(r["created_at"]), u=r["username"],
                    a=money(r["amount"]), x=r["message"] or "") for r in dons],
         poll=poll_state(sid, a["vid"] if a else None) if s["live"] else None)
 
@@ -1229,10 +1243,14 @@ def chat(sid):
     if not text:
         return jsonify(ok=False), 400
     s = q(CHAT_STATE, (sid,), one=True)
-    if not s or not s["live"]:
-        return jsonify(ok=False, error=T("Эфир завершён, чат закрыт")), 400
+    if not s:
+        return jsonify(ok=False, error=T("Эфир не найден")), 404
     role = chat_role(s, a)
-    if text.startswith("/") and not text.lower().startswith("/me "):
+    command = text.startswith("/") and not text.lower().startswith("/me ")
+    # после эфира писать нельзя, но модераторы могут чистить запись чата (удалить сообщение, забанить)
+    if not s["live"] and not (command and role in ("streamer", "mod")):
+        return jsonify(ok=False, error=T("Эфир завершён, чат закрыт")), 400
+    if command:
         return chat_command(s, role, text)
     if role not in ("streamer", "mod"):
         ban = q("""SELECT expires_at FROM chat_bans
@@ -1291,7 +1309,7 @@ def donate(sid):
         if ajax:
             return jsonify(ok=False, msg=T("Чтобы донатить, войди в аккаунт"), login=True), 401
         flash(T("Чтобы донатить, войди в аккаунт"), "err")
-        return redirect(url_for("login"))
+        return to_login()
     s = q("SELECT streamer_id FROM streams WHERE id = %s AND ended_at IS NULL", (sid,), one=True)
     if not s:
         return reply(False, T("Эфир уже завершён, донат не отправлен"), 400)
@@ -1316,7 +1334,7 @@ def follow(stid):
         if ajax:
             return jsonify(ok=False, msg=T("Чтобы подписаться, войди в аккаунт"), login=True), 401
         flash(T("Чтобы подписаться, войди в аккаунт"), "err")
-        return redirect(url_for("login"))
+        return to_login()
     if not q("SELECT 1 FROM streamers WHERE id = %s", (stid,), one=True):
         abort(404)
     if stid == session["user"].get("sid"):
@@ -1342,12 +1360,12 @@ def follow(stid):
 def profile():
     u = need("viewer")
     if not u:
-        return redirect(url_for("login"))
-    follows = q("""SELECT st.nickname, f.followed_at,
+        return to_login()
+    follows = q("""SELECT st.id, st.nickname, st.avatar, f.followed_at,
                      (SELECT s.id FROM streams s WHERE s.streamer_id = st.id AND s.ended_at IS NULL LIMIT 1) AS live_id
                    FROM follows f JOIN streamers st ON st.id = f.streamer_id
                    WHERE f.viewer_id = %s ORDER BY f.followed_at DESC""", (u["id"],))
-    dons = q("""SELECT st.nickname, s.title, d.amount, d.created_at
+    dons = q("""SELECT st.nickname, s.id AS stream_id, s.title, d.amount, d.message, d.created_at
                 FROM donations d JOIN streams s ON s.id = d.stream_id
                 JOIN streamers st ON st.id = s.streamer_id
                 WHERE d.viewer_id = %s ORDER BY d.created_at DESC""", (u["id"],))
@@ -1360,7 +1378,7 @@ def profile():
 def notifications():
     a = account()
     if not a:
-        return redirect(url_for("login"))
+        return to_login()
     items = q("""SELECT id, kind, text, is_read, CAST(EXTRACT(EPOCH FROM (NOW() - created_at)) AS INTEGER) AS age
                  FROM notifications WHERE viewer_id = %s ORDER BY id DESC LIMIT 100""", (a["vid"],))
     return render_template("notifications.html", items=items)
@@ -1378,7 +1396,7 @@ def notifications_read():
 def notification_go(nid):
     a = account()
     if not a:
-        return redirect(url_for("login"))
+        return to_login()
     r = q("UPDATE notifications SET is_read = TRUE WHERE id = %s AND viewer_id = %s RETURNING link",
           (nid, a["vid"]), one=True)
     return redirect((r or {}).get("link") or url_for("notifications"))
@@ -1401,7 +1419,7 @@ def account():
 def settings():
     a = account()
     if not a:
-        return redirect(url_for("login"))
+        return to_login()
     row = q("SELECT username, email FROM viewers WHERE id = %s", (a["vid"],), one=True)
     img = q("SELECT avatar, banner, bio FROM streamers WHERE id = %s", (a["sid"],), one=True)
     return render_template("settings.html", acc=row, img=img, a=a, themes=THEMES)
@@ -1411,7 +1429,7 @@ def settings():
 def settings_nick():
     a = account()
     if not a:
-        return redirect(url_for("login"))
+        return to_login()
     name = request.form.get("name", "").strip()
     if not name or len(name) > 50:  # остальное (длина 3–25, символы) проверяет ограничение в базе
         flash(T(NICK_RULE), "err")
@@ -1439,7 +1457,7 @@ def settings_nick():
 def settings_password():
     a = account()
     if not a:
-        return redirect(url_for("login"))
+        return to_login()
     old = request.form.get("old", "")
     new = request.form.get("new", "")
     row = q("SELECT password_hash FROM viewers WHERE id = %s", (a["vid"],), one=True)
@@ -1453,10 +1471,24 @@ def settings_password():
         flash(T("Новый пароль совпадает с текущим"), "err")
     else:
         h = generate_password_hash(new)
-        q("""WITH v AS (UPDATE viewers SET password_hash = %s WHERE id = %s),
-                  s AS (UPDATE streamers SET password_hash = %s WHERE id = %s)
-             SELECT 1""", (h, a["vid"], h, a["sid"]))
-        flash(T("Пароль изменён"), "ok")
+        # новая версия входа: на других устройствах, где был вход со старым паролем, аккаунт закроется
+        r = q("""WITH v AS (UPDATE viewers SET password_hash = %s, sess_ver = sess_ver + 1 WHERE id = %s RETURNING sess_ver),
+                      s AS (UPDATE streamers SET password_hash = %s WHERE id = %s)
+                 SELECT sess_ver FROM v""", (h, a["vid"], h, a["sid"]), one=True)
+        session["sv"] = r["sess_ver"] if r else 0
+        flash(T("Пароль изменён. На других устройствах нужно будет войти заново."), "ok")
+    return redirect(url_for("settings"))
+
+
+@app.post("/settings/sessions")
+def settings_sessions():
+    """Выйти на всех остальных устройствах: старые cookie входа перестают подходить."""
+    a = account()
+    if not a:
+        return to_login()
+    r = q("UPDATE viewers SET sess_ver = sess_ver + 1 WHERE id = %s RETURNING sess_ver", (a["vid"],), one=True)
+    session["sv"] = r["sess_ver"] if r else 0
+    flash(T("Готово: на всех остальных устройствах ты вышел из аккаунта"), "ok")
     return redirect(url_for("settings"))
 
 
@@ -1464,7 +1496,7 @@ def settings_password():
 def settings_email():
     a = account()
     if not a:
-        return redirect(url_for("login"))
+        return to_login()
     if request.form.get("action") == "unlink":
         q("UPDATE viewers SET email = NULL WHERE id = %s", (a["vid"],))
         flash(T("Почта отвязана"), "ok")
@@ -1502,8 +1534,8 @@ def settings_image(kind):
         if not f or not f.filename:
             flash(T("Выбери файл"), "err")
             return redirect(url_for("settings"))
-        ext = os.path.splitext(f.filename)[1].lower()
-        if ext not in IMG_EXT:
+        ext = image_kind(f)  # по содержимому файла, а не по имени: переименованный .exe не пройдёт
+        if not ext:
             flash(T("Нужна картинка: png, jpg, webp или gif"), "err")
             return redirect(url_for("settings"))
         name = uuid.uuid4().hex + ext
@@ -1604,7 +1636,7 @@ def studio():
     u = need("streamer")
     if not u:
         flash(T("Чтобы открыть студию, войди в аккаунт"), "err")
-        return redirect(url_for("login"))
+        return to_login()
     i = dict(i=u["id"])
     cur = q("SELECT s.id, s.title, s.category_id, s.peak_viewers, COALESCE(s.views, 0) AS views, " + VNOW + " AS viewers, "
             "CAST(EXTRACT(EPOCH FROM (NOW() - s.started_at)) AS INTEGER) AS elapsed "
@@ -1671,7 +1703,7 @@ def studio_stats():
     Галочка «все эфиры» выбирает LEFT JOIN (эфиры без донатов тоже видны) или INNER JOIN (только с донатами)."""
     u = need("streamer")
     if not u:
-        return redirect(url_for("login"))
+        return to_login()
     f = dict(sid=u["id"], cat=request.args.get("cat", 0, type=int),
              min=max(0, request.args.get("min", 0, type=float)))
     show_all = "1" in request.args.getlist("all") or "all" not in request.args  # по умолчанию все эфиры
@@ -1710,7 +1742,7 @@ def studio_best():
     поиск эфиров, где был зритель (писал в чат или донатил)."""
     u = need("streamer")
     if not u:
-        return redirect(url_for("login"))
+        return to_login()
     who = request.args.get("who", "").strip()[:50]
     like = who.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")  # ищем текст как есть
     f = dict(sid=u["id"], above=request.args.get("above") == "1", who=f"%{like}%" if who else "")
@@ -1722,10 +1754,15 @@ def studio_best():
 @app.post("/studio/start")
 def start_stream():
     u = need("streamer")
+    if not u:
+        return to_login()
     title = request.form.get("title", "").strip()[:100]
     cat = request.form.get("category", type=int)
-    if not u or not title or not cat:
+    if not title or not cat:
         flash(T("Введи название стрима"), "err")
+        return redirect(url_for("studio"))
+    if not category_exists(cat):
+        flash(T("Выбери категорию из списка"), "err")
         return redirect(url_for("studio"))
     if q("SELECT 1 FROM streams WHERE streamer_id = %s AND ended_at IS NULL", (u["id"],), one=True):
         flash(T("Эфир уже идёт, сначала заверши его"), "err")
@@ -1733,8 +1770,8 @@ def start_stream():
     cover = None
     f = request.files.get("cover")
     if f and f.filename:
-        ext = os.path.splitext(f.filename)[1].lower()
-        if ext not in IMG_EXT:
+        ext = image_kind(f)
+        if not ext:
             flash(T("Нужна картинка: png, jpg, webp или gif"), "err")
             return redirect(url_for("studio"))
         name = uuid.uuid4().hex + ext
@@ -1769,9 +1806,11 @@ def studio_update():
     title = request.form.get("title", "").strip()[:100]
     cat = request.form.get("category", type=int)
     if not u:
-        return redirect(url_for("login"))
+        return to_login()
     if not title or not cat:
         flash(T("Название не может быть пустым"), "err")
+    elif not category_exists(cat):
+        flash(T("Выбери категорию из списка"), "err")
     else:
         q("UPDATE streams SET title = %s, category_id = %s WHERE streamer_id = %s AND ended_at IS NULL",
           (title, cat, u["id"]))
@@ -1783,7 +1822,7 @@ def studio_update():
 def studio_chat():
     u = need("streamer")
     if not u:
-        return redirect(url_for("login"))
+        return to_login()
     slow = request.form.get("slow", type=int)
     if slow not in (0, 3, 5, 10, 30, 60):
         slow = 0
@@ -1799,7 +1838,7 @@ def studio_chat():
 def studio_mod_add():
     u = need("streamer")
     if not u:
-        return redirect(url_for("login"))
+        return to_login()
     t = find_viewer(request.form.get("name", ""))
     if not t:
         flash(T("Пользователя с таким ником нет"), "err")
@@ -1843,7 +1882,7 @@ def studio_key_reset():
 def studio_poll():
     u = need("streamer")
     if not u:
-        return redirect(url_for("login"))
+        return to_login()
     cur = q("SELECT id FROM streams WHERE streamer_id = %s AND ended_at IS NULL", (u["id"],), one=True)
     question = request.form.get("question", "").strip()[:120]
     options = [o.strip()[:60] for o in request.form.getlist("opt") if o.strip()][:4]
@@ -1914,7 +1953,7 @@ def api_overlay(sid):
 def settings_bio():
     a = account()
     if not a:
-        return redirect(url_for("login"))
+        return to_login()
     q("UPDATE v_channel_settings SET bio = %s WHERE id = %s", (request.form.get("bio", "").strip()[:500] or None, a["sid"]))
     flash(T("Описание канала сохранено"), "ok")
     return redirect(url_for("settings"))
@@ -1969,7 +2008,7 @@ def reports():
     a = account()
     if not a:
         flash(T("Войди в аккаунт, чтобы отправить жалобу"), "err")
-        return redirect(url_for("login"))
+        return to_login()
     if request.method == "POST":
         kind = request.form.get("kind", "")
         target = request.form.get("target", "").strip()[:100]
@@ -2007,7 +2046,7 @@ def reports():
 def appeal(stid):
     a = account()
     if not a:
-        return redirect(url_for("login"))
+        return to_login()
     text = request.form.get("text", "").strip()[:1000]
     ban = q("""SELECT st.nickname FROM chat_bans b JOIN streamers st ON st.id = b.streamer_id
                WHERE b.streamer_id = %s AND b.viewer_id = %s AND (b.expires_at IS NULL OR b.expires_at > NOW())""",
@@ -2050,7 +2089,7 @@ def feedback():
     a = account()
     if request.method == "POST":
         if not a:
-            return redirect(url_for("login"))
+            return to_login()
         text = request.form.get("text", "").strip()[:2000]
         rating = request.form.get("rating", type=int)
         if rating not in (1, 2, 3, 4, 5):
@@ -2083,7 +2122,14 @@ def admin():
     # ПР9: материализованное представление читается мгновенно, данные на момент последнего REFRESH
     cstats = q("""SELECT category, streams, streamers, views, best_peak, donations, refreshed_at
                   FROM mv_category_stats ORDER BY views DESC, streams DESC, category""")
-    return render_template("admin.html", rows=rows, fb=fb, st=st, counts=counts, cstats=cstats)
+    totals = q("""SELECT (SELECT COUNT(*) FROM viewers) AS users,
+                         (SELECT COUNT(*) FROM viewers WHERE id IN (SELECT viewer_id FROM chat_messages
+                            WHERE sent_at > NOW() - INTERVAL '7 days')) AS active,
+                         (SELECT COUNT(*) FROM streams) AS streams,
+                         (SELECT COUNT(*) FROM streams WHERE ended_at IS NULL) AS live,
+                         (SELECT COUNT(*) FROM chat_messages WHERE NOT deleted) AS msgs,
+                         (SELECT COALESCE(SUM(amount), 0) FROM donations) AS dons""", one=True)
+    return render_template("admin.html", rows=rows, fb=fb, st=st, counts=counts, cstats=cstats, totals=totals)
 
 
 @app.post("/admin/refresh-stats")
@@ -2109,40 +2155,402 @@ def admin_report(rid, act):
     return redirect(url_for("admin"))
 
 
+# ---------- доработки: безопасность, время зрителя, подсказки поиска, данные аккаунта ----------
+# Импорты для этих функций стоят здесь, а не в начале файла, чтобы не сдвигать строки 1–899:
+# на их номера ссылается шпаргалка к защите ПР11–ПР12.
+import time  # noqa: E402
+from collections import defaultdict, deque  # noqa: E402
+from datetime import date  # noqa: E402
+
+from markupsafe import Markup  # noqa: E402
+
+app.config.update(PERMANENT_SESSION_LIFETIME=timedelta(days=30),  # «запомнить вход» на 30 дней
+                  SEND_FILE_MAX_AGE_DEFAULT=86400)                # картинки и скрипты браузер кэширует на сутки
+THEMES["auto"] = ("Как в системе", "#0e0e10", "#f7f7f8")
+
+
+def _setup_more():
+    """Доработки базы (выполняет setup() от имени владельца таблиц).
+    sess_ver — версия входа: смена пароля или «выйти на всех устройствах» увеличивает её,
+    и cookie входа на других устройствах перестают подходить."""
+    migrate("ALTER TABLE viewers ADD COLUMN IF NOT EXISTS sess_ver INT NOT NULL DEFAULT 0")
+
+
+# --- защита от подделки запросов (CSRF) и заголовки безопасности ---
+
+@app.before_request
+def same_origin():
+    """POST принимаем только со страниц этого сайта. Браузер сам пишет в Origin (или Referer),
+    откуда отправлена форма, и чужая страница подделать это не может. Это вторая линия защиты
+    поверх cookie SameSite=Lax."""
+    if request.method in ("GET", "HEAD", "OPTIONS") or request.endpoint == "mtx_auth":
+        return
+    src = request.headers.get("Origin")
+    if not src or src == "null":
+        src = request.headers.get("Referer")
+    if src and urllib.parse.urlsplit(src).netloc != request.host:
+        print("CSRF BLOCKED:", request.method, request.path, "from", src[:100], file=sys.stderr)
+        abort(403)
+
+
+@app.after_request
+def security_headers(resp):
+    h = resp.headers
+    h.setdefault("X-Content-Type-Options", "nosniff")               # картинка не исполнится как скрипт
+    h.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    h.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    if request.endpoint != "overlay":                                # алерты для OBS можно встраивать
+        h.setdefault("X-Frame-Options", "SAMEORIGIN")                # сайт нельзя спрятать в чужой рамке
+    if request.is_secure:
+        h.setdefault("Strict-Transport-Security", "max-age=15552000")  # полгода только HTTPS
+    return resp
+
+
+@app.errorhandler(403)
+def forbidden(e):
+    if request.path.startswith(("/api/", "/whep/", "/stream/", "/poll/")) or \
+            request.headers.get("X-Requested-With") == "fetch":
+        return jsonify(ok=False, error=T("Запрос отклонён. Обнови страницу и попробуй ещё раз.")), 403
+    try:
+        return render_template("error.html", code=403, title=T("Запрос отклонён"),
+                               text=T("Форма пришла не со страницы StreamHub. Обнови страницу и попробуй ещё раз.")), 403
+    except Exception:
+        return T("Запрос отклонён"), 403
+
+
+# --- вход: возврат на страницу, лимит попыток, версия входа ---
+
+def safe_next(u):
+    """Куда вернуть после входа: только на страницу этого сайта (не на чужой адрес)."""
+    if not u:
+        return None
+    p = urllib.parse.urlsplit(u)
+    if p.netloc and p.netloc != request.host:
+        return None
+    path = p.path or "/"
+    if not path.startswith("/") or path.startswith(("//", "/\\")) or \
+            path.startswith(("/login", "/register", "/logout", "/__")) or path == "/":
+        return None
+    return path + ("?" + p.query if p.query else "")
+
+
+def to_login():
+    """На страницу входа; после входа человек вернётся туда, где был."""
+    nxt = safe_next(request.full_path if request.method == "GET" else request.referrer)
+    return redirect(url_for("login", next=nxt) if nxt else url_for("login"))
+
+
+_fails = defaultdict(deque)   # (IP, ник) -> время неудачных попыток входа
+_fails_lock = threading.Lock()
+FAIL_WINDOW, FAIL_MAX = 600, 8  # 8 неудачных попыток на ник (и 32 на IP) за 10 минут
+
+
+def _fail_keys(name):
+    ip = request.remote_addr or "?"
+    return ((ip, name.lower()), FAIL_MAX), ((ip, ""), FAIL_MAX * 4)
+
+
+def login_blocked(name):
+    """Подбор пароля: после 8 неудачных попыток за 10 минут вход с этого IP на этот ник закрыт."""
+    now = time.time()
+    with _fails_lock:
+        for key, limit in _fail_keys(name):
+            d = _fails.get(key)
+            while d and d[0] < now - FAIL_WINDOW:
+                d.popleft()
+            if d is not None and len(d) >= limit:
+                return True
+    return False
+
+
+def login_failed(name):
+    now = time.time()
+    with _fails_lock:
+        for key, _ in _fail_keys(name):
+            _fails[key].append(now)
+        if len(_fails) > 5000:  # чистим старые записи, чтобы память не росла
+            for key in [k for k, d in _fails.items() if not d or d[-1] < now - FAIL_WINDOW]:
+                del _fails[key]
+
+
+def login_ok(name):
+    with _fails_lock:
+        _fails.pop(_fail_keys(name)[0][0], None)
+
+
+def session_version(vid):
+    r = q("SELECT sess_ver FROM viewers WHERE id = %s", (vid,), one=True)
+    return r["sess_ver"] if r else None
+
+
+# частые запросы плеера и чата: им проверка входа не нужна, а базу она бы нагружала
+NO_SESSION_CHECK = {"static", "hls_proxy", "whep_proxy", "api_ping", "api_chat", "api_state", "api_overlay",
+                    "rec_video", "mtx_auth", "healthz", "icon", "robots", "sitemap", "manifest"}
+
+
+@app.before_request
+def check_session():
+    """Вход отозван (сменили пароль или нажали «выйти на всех устройствах»): закрываем его и здесь."""
+    u = session.get("user")
+    if not u or "vid" not in u or request.endpoint in NO_SESSION_CHECK:
+        return
+    try:
+        ver = session_version(u["vid"])
+    except psycopg2.Error:
+        return  # база недоступна: страница сама покажет ошибку
+    if ver is None or ver != session.get("sv", 0):
+        session.clear()
+
+
+# --- загрузки и проверки ---
+
+def image_kind(f):
+    """Расширение по содержимому файла (первые байты), а не по имени. Не картинка — None."""
+    head = f.stream.read(16)
+    f.stream.seek(0)
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def category_exists(cid):
+    return bool(q("SELECT 1 FROM categories WHERE id = %s", (cid,), one=True))
+
+
+# --- время по часам зрителя ---
+# В базе время хранится без часового пояса, по часам сервера (на сервере это UTC).
+# Страница получает точный момент, а браузер показывает его по часам зрителя (в Казахстане UTC+5).
+
+_db_offset = None
+
+
+def db_offset():
+    """На сколько секунд часы базы отличаются от UTC."""
+    global _db_offset
+    if _db_offset is None:
+        try:
+            _db_offset = int(q("SELECT EXTRACT(TIMEZONE FROM NOW()) AS o", one=True)["o"])
+        except (psycopg2.Error, TypeError, KeyError):
+            return 0
+    return _db_offset
+
+
+def epoch(x):
+    """Время из базы в секунды Unix."""
+    if not x:
+        return None
+    if x.tzinfo is None:
+        x = x.replace(tzinfo=timezone(timedelta(seconds=db_offset())))
+    return x.timestamp()
+
+
+TIME_FMT = {"d": "%d.%m.%Y", "dm": "%d.%m", "dmt": "%d.%m %H:%M", "dt": "%d.%m.%Y %H:%M",
+            "dts": "%d.%m.%Y %H:%M:%S", "t": "%H:%M"}
+
+
+def lt(x, f="dt"):
+    """<time> для шаблона: внутри время по UTC, скрипт страницы переписывает его на местное время."""
+    if isinstance(x, str):
+        try:
+            x = datetime.fromisoformat(x)
+        except ValueError:
+            return x
+    if not isinstance(x, datetime):
+        return x.strftime(TIME_FMT["d"]) if isinstance(x, date) else ""
+    u = datetime.fromtimestamp(epoch(x), timezone.utc)
+    return Markup('<time class="lt" datetime="%s" data-f="%s">%s</time>') % (
+        u.strftime("%Y-%m-%dT%H:%M:%SZ"), f if f in TIME_FMT else "dt", u.strftime(TIME_FMT.get(f, TIME_FMT["dt"])))
+
+
+app.jinja_env.globals.update(lt=lt, NICK_RULE=NICK_RULE)
+
+
+# --- подсказки поиска и уведомления без перезагрузки ---
+
+def like_text(t):
+    return "%" + t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+@app.route("/api/suggest")
+def api_suggest():
+    """Подсказки под строкой поиска: каналы (сначала те, кто в эфире) и категории."""
+    t = request.args.get("q", "").strip()[:50]
+    if not t:
+        return jsonify(ch=[], cat=[])
+    ch = q(SIDE_SQL.format(src="streamers st") +
+           "WHERE st.nickname ILIKE %s ORDER BY (s.id IS NULL), (LOWER(st.nickname) <> LOWER(%s)), st.nickname LIMIT 6",
+           (like_text(t), t))
+    low = t.lower()
+    cats = [c for c in cat_rows() if low in (c["name"] + "\n" + T(c["name"])).lower()][:4]
+    return jsonify(
+        ch=[dict(n=r["nickname"], id=r["id"], av=r["avatar"], live=bool(r["live_id"]),
+                 v=r["viewers"] if r["live_id"] else 0, c=T(r["category"]) if r["live_id"] and r["category"] else "")
+            for r in ch],
+        cat=[dict(id=c["id"], n=T(c["name"]), v=c["viewers"], live=c["live"], ic=c["icon"]) for c in cats])
+
+
+@app.route("/api/notif")
+def api_notif():
+    """Колокольчик обновляется сам: число непрочитанных и последние уведомления."""
+    a = account()
+    if not a:
+        return jsonify(unread=0, rows=[])
+    rows = q("""SELECT id, text, is_read, CAST(EXTRACT(EPOCH FROM (NOW() - created_at)) AS INTEGER) AS age
+                FROM notifications WHERE viewer_id = %s ORDER BY id DESC LIMIT 8""", (a["vid"],))
+    unread = q("SELECT COUNT(*) AS n FROM notifications WHERE viewer_id = %s AND NOT is_read",
+               (a["vid"],), one=True)["n"]
+    return jsonify(unread=unread, rows=[dict(id=r["id"], x=notif_text(r["text"]), new=not r["is_read"], a=ago(r["age"]))
+                                        for r in rows])
+
+
+# --- центр конфиденциальности: выгрузка своих данных ---
+
+def _plain(rows):
+    out = []
+    for r in rows:
+        out.append({k: (v.isoformat() if isinstance(v, (datetime, date)) else float(v) if isinstance(v, Decimal) else v)
+                    for k, v in r.items()})
+    return out
+
+
+@app.route("/privacy/export")
+def privacy_export():
+    """Все данные аккаунта одним файлом JSON. Пароля в нём нет: хранится только его хэш, и его не отдаём."""
+    a = account()
+    if not a:
+        return to_login()
+    i = (a["vid"],)
+    data = dict(
+        exported_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        note="Время в файле — по часам сервера StreamHub (UTC).",
+        account=_plain(q("SELECT id, username, email FROM viewers WHERE id = %s", i)),
+        channel=_plain(q("""SELECT id, nickname, bio, avatar, banner, slow_mode, followers_only
+                            FROM streamers WHERE id = %s""", (a["sid"],))),
+        streams=_plain(q("""SELECT s.id, s.title, c.name AS category, s.started_at, s.ended_at, s.peak_viewers, s.views
+                            FROM streams s JOIN categories c ON c.id = s.category_id
+                            WHERE s.streamer_id = %s ORDER BY s.id""", (a["sid"],))),
+        following=_plain(q("""SELECT st.nickname, f.followed_at FROM follows f
+                              JOIN streamers st ON st.id = f.streamer_id WHERE f.viewer_id = %s ORDER BY f.followed_at""", i)),
+        donations=_plain(q("""SELECT d.created_at, d.amount, d.message, st.nickname AS streamer, s.title AS stream
+                              FROM donations d JOIN streams s ON s.id = d.stream_id JOIN streamers st ON st.id = s.streamer_id
+                              WHERE d.viewer_id = %s ORDER BY d.created_at""", i)),
+        chat_messages=_plain(q("""SELECT m.sent_at, m.text, m.deleted, m.stream_id FROM chat_messages m
+                                  WHERE m.viewer_id = %s ORDER BY m.sent_at LIMIT 20000""", i)),
+        poll_votes=_plain(q("""SELECT p.question, o.text AS answer, v.voted_at FROM poll_votes v
+                               JOIN polls p ON p.id = v.poll_id JOIN poll_options o ON o.id = v.option_id
+                               WHERE v.viewer_id = %s ORDER BY v.voted_at""", i)),
+        notifications=_plain(q("SELECT created_at, kind, text, link, is_read FROM notifications WHERE viewer_id = %s ORDER BY id", i)),
+        reports=_plain(q("""SELECT id, created_at, target_kind, target, reason, details, status FROM reports
+                            WHERE reporter_id = %s ORDER BY id""", i)),
+        ban_appeals=_plain(q("""SELECT ap.created_at, st.nickname AS channel, ap.text, ap.status FROM ban_appeals ap
+                                JOIN streamers st ON st.id = ap.streamer_id WHERE ap.viewer_id = %s ORDER BY ap.id""", i)),
+        feedback=_plain(q("SELECT created_at, rating, text FROM feedback WHERE viewer_id = %s ORDER BY id", i)))
+    body = json.dumps(data, ensure_ascii=False, indent=2, default=str)
+    return Response(body, mimetype="application/json", headers={
+        "Content-Disposition": "attachment; filename=streamhub-data-%d.json" % a["vid"], "Cache-Control": "no-store"})
+
+
+# --- служебные адреса: проверка работы, значок, robots.txt, карта сайта, PWA ---
+
+@app.route("/healthz")
+def healthz():
+    """Для проверки после выкладки и мониторинга: сайт жив и база отвечает."""
+    try:
+        q("SELECT 1")
+    except psycopg2.Error:
+        return "db error", 503, {"Content-Type": "text/plain", "Cache-Control": "no-store"}
+    return "ok", 200, {"Content-Type": "text/plain", "Cache-Control": "no-store"}
+
+
+ICON_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" '
+            'fill="#9147ff"/><path d="M9 10h14v9h-5l-3 3v-3H9z" fill="#fff"/></svg>')
+
+
+@app.route("/favicon.ico")
+@app.route("/icon.svg")
+def icon():
+    """Значок сайта. Браузеры сами спрашивают /favicon.ico: раньше это была страница 404 с запросами к базе."""
+    return Response(ICON_SVG, mimetype="image/svg+xml", headers={"Cache-Control": "public, max-age=604800"})
+
+
+@app.route("/robots.txt")
+def robots():
+    hidden = ("/studio", "/settings", "/admin", "/me", "/notifications", "/n/", "/reports", "/api/", "/hls/",
+              "/whep/", "/rec/", "/overlay/", "/lang/", "/privacy/export", "/login", "/register")
+    body = "User-agent: *\n" + "".join("Disallow: %s\n" % p for p in hidden) + \
+           "Sitemap: %s\n" % url_for("sitemap", _external=True)
+    return Response(body, mimetype="text/plain", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.route("/sitemap.xml")
+def sitemap():
+    """Карта сайта для поисковиков: главная, обзор, категории и каналы, где были эфиры."""
+    urls = [url_for("home", _external=True), url_for("browse", _external=True), url_for("privacy", _external=True)]
+    urls += [url_for("category", cid=r["id"], _external=True) for r in q("SELECT id FROM categories ORDER BY id")]
+    urls += [url_for("channel", name=r["nickname"], _external=True) for r in q(
+        "SELECT st.nickname FROM streamers st WHERE EXISTS (SELECT 1 FROM streams s WHERE s.streamer_id = st.id) "
+        "ORDER BY st.nickname")]
+    body = ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
+            "".join("  <url><loc>%s</loc></url>\n" % Markup.escape(u) for u in urls) + "</urlset>\n")
+    return Response(body, mimetype="application/xml", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.route("/manifest.webmanifest")
+def manifest():
+    """Сайт можно установить на телефон или компьютер как приложение (значок на рабочем столе)."""
+    return Response(json.dumps(dict(
+        name="StreamHub", short_name="StreamHub", lang=cur_lang(), start_url="/", scope="/", display="standalone",
+        background_color="#0e0e10", theme_color="#9147ff", description=T("Прямые эфиры, чат и донаты"),
+        icons=[dict(src="/static/icon-192.png", sizes="192x192", type="image/png", purpose="any"),
+               dict(src="/static/icon-512.png", sizes="512x512", type="image/png", purpose="any"),
+               dict(src="/icon.svg", sizes="any", type="image/svg+xml", purpose="any")]), ensure_ascii=False),
+        mimetype="application/manifest+json", headers={"Cache-Control": "public, max-age=86400"})
+
+
 # ---------- шаблоны ----------
 
 BASE = r"""<!doctype html>
-<html lang="{{ lang }}" data-theme="{{ theme }}"><head><meta charset="utf-8"><script>window.TRJS={{ js_tr()|tojson }};function L(s){return TRJS[s]||s}</script>
+<html lang="{{ lang }}" data-theme="{{ theme }}"><head><meta charset="utf-8"><script>window.TRJS={{ js_tr()|tojson }};function L(s){return TRJS[s]||s}
+/* время по часам зрителя: ts в секундах Unix, f: d, dm, dmt, dt, dts, t */
+function fmtTs(ts,f){const d=new Date(ts*1000),p=n=>String(n).padStart(2,'0'),D=p(d.getDate())+'.'+p(d.getMonth()+1),Y='.'+d.getFullYear(),H=p(d.getHours())+':'+p(d.getMinutes());return f==='d'?D+Y:f==='dm'?D:f==='dmt'?D+' '+H:f==='t'?H:f==='dts'?D+Y+' '+H+':'+p(d.getSeconds()):D+Y+' '+H}</script>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}StreamHub{% endblock %}</title>
+<meta name="description" content="{% block desc %}{{ _('StreamHub: прямые эфиры, чат, донаты и записи трансляций. Смотри стримы или запусти свой.') }}{% endblock %}">
 <meta name="theme-color" content="#9147ff">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%239147ff'/%3E%3Cpath d='M9 10h14v9h-5l-3 3v-3H9z' fill='%23fff'/%3E%3C/svg%3E">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&family=Manrope:wght@400;600;700&family=Unbounded:wght@600;800&display=swap" rel="stylesheet">
+<link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/static/icon-180.png"><link rel="manifest" href="/manifest.webmanifest">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
 <style>
 :root{--bg:#17141f;--panel:#211d2e;--line:#352f49;--text:#ede9f8;--muted:#9b94b3;--live:#ff3d6e;--accent:#8c6bff;--ok:#38d6a6}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Manrope,system-ui,sans-serif}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Inter,system-ui,sans-serif}
 a{color:inherit;text-decoration:none}
 header{display:flex;align-items:center;gap:20px;padding:14px 28px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
-.logo{font:800 20px Unbounded,sans-serif;letter-spacing:-.5px}
+.logo{font:800 20px Inter,sans-serif;letter-spacing:-.5px}
 .logo i{font-style:normal;color:var(--live)}
 header nav{margin-left:auto;display:flex;gap:10px;align-items:center}
-.btn{display:inline-block;border:0;border-radius:8px;padding:9px 16px;font:600 14px Manrope,sans-serif;background:var(--accent);color:#fff;cursor:pointer}
+.btn{display:inline-block;border:0;border-radius:8px;padding:9px 16px;font:600 14px Inter,sans-serif;background:var(--accent);color:#fff;cursor:pointer}
 .btn.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
 .btn.live{background:var(--live)}
 .btn.ok{background:var(--ok);color:#10261f}
 .wrap{max-width:1180px;margin:0 auto;padding:24px 28px}
-h1,h2{font-family:Unbounded,sans-serif;font-weight:600;margin:0 0 16px}
+h1,h2{font-family:Inter,sans-serif;font-weight:600;margin:0 0 16px}
 h1{font-size:24px}h2{font-size:16px}
 .cols{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:28px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:16px;margin-bottom:32px}
 .card{display:block;background:var(--panel);border-radius:10px;overflow:hidden;border:1px solid var(--line)}
-.thumb,.player{background:#2390ff url('/static/default_cover.png') center/cover no-repeat;position:relative;display:flex;align-items:flex-end;padding:12px;font:800 22px Unbounded,sans-serif}
+.thumb,.player{background:#2390ff url('/static/default_cover.png') center/cover no-repeat;position:relative;display:flex;align-items:flex-end;padding:12px;font:800 22px Inter,sans-serif}
 .thumb,.player{text-shadow:0 2px 10px #000b}
 .thumb{aspect-ratio:16/9;overflow:hidden}
 .thumb .cat{position:relative;z-index:1}
 .player{aspect-ratio:16/9;font-size:34px;border-radius:10px}
-.badge{z-index:2;position:absolute;top:10px;left:10px;background:var(--live);font:700 12px Manrope,sans-serif;padding:2px 8px;border-radius:5px}
+.badge{z-index:2;position:absolute;top:10px;left:10px;background:var(--live);font:700 12px Inter,sans-serif;padding:2px 8px;border-radius:5px}
 .badge.off{background:#000a;color:var(--muted)}
 .card .info{padding:12px}
 .card .info b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -2162,12 +2570,12 @@ label{font-size:13px;color:var(--muted)}
 table{width:100%;border-collapse:collapse;font-size:14px}
 td,th{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600}
 .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:20px}
-.stats b{font:800 26px Unbounded,sans-serif;display:block}
+.stats b{font:800 26px Inter,sans-serif;display:block}
 .narrow{max-width:420px;margin:40px auto}
 .player{overflow:hidden;user-select:none;-webkit-user-select:none}
 .player video{object-fit:contain}
-.big{position:absolute;z-index:4;left:50%;top:50%;transform:translate(-50%,-50%);background:#000c;color:#fff;border:1px solid #fff4;border-radius:999px;padding:12px 20px;font:700 15px Manrope,sans-serif;cursor:pointer;text-shadow:none}
-.ctl{position:absolute;left:0;right:0;bottom:0;z-index:3;display:flex;align-items:center;gap:4px;padding:30px 10px 8px;background:linear-gradient(transparent,#000d);opacity:0;pointer-events:none;transition:opacity .2s;font:600 13px Manrope,sans-serif;text-shadow:none}
+.big{position:absolute;z-index:4;left:50%;top:50%;transform:translate(-50%,-50%);background:#000c;color:#fff;border:1px solid #fff4;border-radius:999px;padding:12px 20px;font:700 15px Inter,sans-serif;cursor:pointer;text-shadow:none}
+.ctl{position:absolute;left:0;right:0;bottom:0;z-index:3;display:flex;align-items:center;gap:4px;padding:30px 10px 8px;background:linear-gradient(transparent,#000d);opacity:0;pointer-events:none;transition:opacity .2s;font:600 13px Inter,sans-serif;text-shadow:none}
 .player:not(.seen) .ctl{display:none}
 .player.show .ctl,.player.paused .ctl{opacity:1;pointer-events:auto}
 @media(hover:hover){.player:hover .ctl{opacity:1;pointer-events:auto}}
@@ -2176,7 +2584,7 @@ td,th{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}th{col
 .ctl svg{width:24px;height:24px;fill:#fff}
 .ctl .sp{flex:1}
 .ctl input[type=range]{width:90px;margin:0 6px;padding:0;border:0;background:none;accent-color:var(--accent)}
-.ctl .livebtn{width:auto;padding:0 12px;margin-left:6px;font:700 13px Manrope,sans-serif;background:var(--live);border-radius:999px;height:30px}
+.ctl .livebtn{width:auto;padding:0 12px;margin-left:6px;font:700 13px Inter,sans-serif;background:var(--live);border-radius:999px;height:30px}
 .ctl .livebtn:hover{background:var(--live);filter:brightness(1.15)}
 .ctl .livebtn.off{background:#fff3}
 .player:fullscreen{border-radius:0;aspect-ratio:auto;width:100%;height:100%}
@@ -2435,12 +2843,51 @@ button.po{cursor:pointer}button.po:hover{border-color:var(--accent)}
 .hero-i{padding:14px}
 .theatre .watch{grid-template-columns:minmax(0,1fr)}
 }
+
+/* ---- доработки: тема «как в системе», доступность, мобильное меню, подсказки поиска ---- */
+@media(prefers-color-scheme:light){html[data-theme=auto]{--bg:#f7f7f8;--panel:#fff;--line:#dcdce1;--text:#0e0e10;--muted:#5b5b66;--bar:#fff;--side:#efeff1;--ov:#0000000d;--ov2:#e3e3e8}html[data-theme=auto] .msg b{filter:brightness(.6)}}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.search input:focus-visible{outline:0}
+.stats b{white-space:nowrap;font-weight:800}
+.burger{display:none;width:36px;height:36px;border:0;border-radius:6px;background:none;color:var(--text);cursor:pointer;place-items:center;padding:0;flex:none}
+.burger:hover{background:var(--ov)}.burger svg{width:22px;height:22px;fill:currentColor}
+.scrim,.mnav{display:none}
+.mnav a{display:block;padding:9px 12px;font-weight:700}.mnav a:hover{background:var(--ov)}
+.mnav hr{border:0;border-top:1px solid var(--line);margin:6px 0}
+@media(max-width:1000px){
+.burger{display:grid}
+body.drawer .side{display:block;position:fixed;top:0;left:0;bottom:0;width:min(290px,86vw);height:100%;z-index:41;box-shadow:8px 0 24px #000a;padding-top:10px}
+body.drawer .scrim{display:block;position:fixed;inset:0;background:#0009;z-index:40}
+body.drawer .sidebtn{display:none}
+body.drawer .mnav{display:block}
+body.drawer{overflow:hidden}
+}
+@media(max-width:850px){header .hide-m{display:none!important}header{gap:8px}header nav{margin-left:auto}}
+.search{position:relative}
+.sugg{position:absolute;top:calc(100% + 6px);left:0;right:0;background:var(--side);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px #000a;z-index:30;padding:6px 0;max-height:70vh;overflow-y:auto}
+.sugg h4{margin:6px 12px 4px;font:700 11px Inter,sans-serif;text-transform:uppercase;letter-spacing:.4px;color:var(--muted)}
+.sugg .sch.sel{background:var(--ov)}
+.sugg .ci{width:34px;height:34px;border-radius:6px;display:grid;place-items:center;background:var(--ov);font-size:18px;flex:none;font-style:normal}
+.sugg .all{display:block;text-align:center;padding:8px 12px;color:var(--accent);font-weight:700;border-top:1px solid var(--line);margin-top:4px}
+.sugg .all:hover,.sugg .all.sel{background:var(--ov)}
+.pw{position:relative;margin:4px 0 12px}.pw input{margin:0;padding-right:46px}
+.pwt{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:36px;height:32px;border:0;border-radius:6px;background:none;color:var(--muted);cursor:pointer;display:grid;place-items:center;padding:0}
+.pwt:hover{background:var(--ov);color:var(--text)}.pwt svg{width:20px;height:20px;fill:currentColor}.pwt.on{color:var(--accent)}
+.hint{margin:-6px 0 12px;font-size:12px}
+.copy{margin:4px 0 12px}.copy .btn{white-space:nowrap}
+.prev{max-width:520px;margin-bottom:10px}.prev .nosig{position:relative;z-index:2;font:600 14px Inter,sans-serif}
+.thumb.on .nosig{display:none}.thumb.on .badge.off{display:none}
+.ended{position:absolute;inset:0;z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#000d;text-shadow:none;font:700 20px Inter,sans-serif;text-align:center;padding:16px;border-radius:inherit}
+.ended small{font:500 14px Inter,sans-serif;color:#ccc}.ended .acts{justify-content:center}
+@media(hover:none){.modmode .msg .mt{display:inline-flex}}  /* на телефоне нет наведения: кнопки модератора видны сразу */
+.dl{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 </style>{% block head %}{% endblock %}</head><body class="{% block bodyclass %}{% endblock %}">
 {% from "cards.html" import av %}{% macro ch(c) %}<a class="sch {{ 'on' if c.live_id }}" href="/u/{{ c.nickname }}"{% if c.live_id %} data-streamer="{{ c.id }}"{% endif %}>{{ av(c.nickname, c.id, c.avatar) }}<span><b>{{ c.nickname }}</b><small>{{ (_(c.category) if c.category else _('Не в сети')) if c.live_id or not me else _('Не в сети') }}</small></span>{% if c.live_id %}<em><u></u>{{ c.viewers }}</em>{% endif %}</a>{% endmacro %}
 <header>
+  <button class="burger" id="burger" type="button" aria-label="{{ _('Меню и каналы') }}" title="{{ _('Меню и каналы') }}" aria-controls="side" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg></button>
   <a class="logo" href="/">stream<i>hub</i></a>
-  <a class="nl" href="/browse">{{ _('Обзор') }}</a>{% if me %}<a class="nl" href="/following">{{ _('Подписки') }}</a>{% endif %}
-  <form class="search" action="/search"><input name="q" value="{{ request.args.get('q', '') }}" placeholder="{{ _('Поиск') }}" autocomplete="off"><button aria-label="{{ _('Найти') }}">&#128269;</button></form>
+  <a class="nl hide-m" href="/browse">{{ _('Обзор') }}</a>{% if me %}<a class="nl hide-m" href="/following">{{ _('Подписки') }}</a>{% endif %}
+  <form class="search" action="/search" role="search"><input name="q" value="{{ request.args.get('q', '') if request.endpoint == 'search' else '' }}" placeholder="{{ _('Поиск') }}" autocomplete="off" enterkeyhint="search" aria-label="{{ _('Поиск каналов и категорий') }}" aria-autocomplete="list"><button aria-label="{{ _('Найти') }}">&#128269;</button></form>
   <nav>
     {% if me %}
       <details class="menu bell"><summary aria-label="{{ _('Уведомления') }}"><svg viewBox="0 0 24 24"><path d="M12 22a2 2 0 0 0 2-2h-4a2 2 0 0 0 2 2zm6-6v-5a6 6 0 0 0-5-5.9V4a1 1 0 0 0-2 0v1.1A6 6 0 0 0 6 11v5l-2 2v1h16v-1z"/></svg>{% if notif.unread %}<b class="nb">{{ notif.unread if notif.unread < 10 else '9+' }}</b>{% endif %}</summary>
@@ -2448,8 +2895,8 @@ button.po{cursor:pointer}button.po:hover{border-color:var(--accent)}
           {% for n in notif.rows %}<a class="nt {{ '' if n.is_read else 'new' }}" href="/n/{{ n.id }}"><span>{{ notif_text(n.text) }}</span><small>{{ n.age|ago }}</small></a>
           {% else %}<p class="muted" style="padding:12px 14px;margin:0">{{ _('Пока тихо. Здесь появятся эфиры твоих подписок.') }}</p>{% endfor %}
           <div class="nf"><a href="/notifications">{{ _('Все уведомления') }}</a>{% if notif.unread %}<form method="post" action="/notifications/read" style="margin:0"><button class="lnk">{{ _('Прочитать все') }}</button></form>{% endif %}</div></div></details>
-      <a class="btn" href="/studio">{{ _('Студия') }}</a>
-      <details class="menu"><summary>{{ av(me.name, me.sid, me.avatar) }}</summary>
+      <a class="btn hide-m" href="/studio">{{ _('Студия') }}</a>
+      <details class="menu"><summary aria-label="{{ _('Меню аккаунта') }}">{{ av(me.name, me.sid, me.avatar) }}</summary>
         <div class="dd"><div class="hd">{{ me.name }}</div>
           <a href="/u/{{ me.name }}">{{ _('Мой канал') }}</a><a href="/me">{{ _('Мой профиль') }}</a><a href="/following">{{ _('Подписки') }}</a><a href="/notifications">{{ _('Уведомления') }}</a><a href="/studio">{{ _('Студия') }}</a>{% if is_admin %}<a href="/admin">{{ _('Админка') }}</a>{% endif %}
           <hr><a href="/privacy">{{ _('Центр конфиденциальности') }}</a><a href="/reports">{{ _('Жалобы и обжалования') }}</a><a href="/feedback">{{ _('Отправить отзыв') }}</a>
@@ -2457,18 +2904,19 @@ button.po{cursor:pointer}button.po:hover{border-color:var(--accent)}
           <div class="lgs"><span>{{ _('Язык') }}</span>{% for k, n in langs.items() %}<a class="{{ 'on' if k == lang }}" href="/lang/{{ k }}?next={{ request.full_path|urlencode }}" title="{{ n }}">{{ 'KZ' if k == 'kk' else k|upper }}</a>{% endfor %}</div>
           <hr><a href="/logout">{{ _('Выйти') }}</a></div></details>
     {% else %}
-      <details class="menu"><summary class="btn ghost" style="padding:8px 12px">{{ 'KZ' if lang == 'kk' else lang|upper }}</summary>
+      <details class="menu hide-m"><summary class="btn ghost" style="padding:8px 12px">{{ 'KZ' if lang == 'kk' else lang|upper }}</summary>
         <div class="dd">{% for k, n in langs.items() %}<a href="/lang/{{ k }}?next={{ request.full_path|urlencode }}">{{ n }}</a>{% endfor %}</div></details>
       <a class="btn ghost" href="/login">{{ _('Войти') }}</a><a class="btn" href="/register">{{ _('Регистрация') }}</a>
     {% endif %}
   </nav>
 </header>
-<div class="shell"><aside class="side"><button class="sidebtn" id="sidebtn" type="button" aria-label="{{ _('Свернуть боковую панель') }}" title="{{ _('Свернуть боковую панель') }}">&#8249;</button>
+<div class="shell"><aside class="side" id="side"><button class="sidebtn" id="sidebtn" type="button" aria-label="{{ _('Свернуть боковую панель') }}" title="{{ _('Свернуть боковую панель') }}">&#8249;</button>
+  <nav class="mnav"><a href="/">{{ _('Главная') }}</a><a href="/browse">{{ _('Обзор') }}</a>{% if me %}<a href="/following">{{ _('Подписки') }}</a><a href="/studio">{{ _('Студия') }}</a>{% else %}<a href="/login">{{ _('Войти') }}</a><a href="/register">{{ _('Регистрация') }}</a>{% endif %}<hr></nav>
   {% if me and side.fol %}<h3>{{ _('Отслеживаемые каналы') }}</h3>{% for c in side.fol %}{{ ch(c) }}{% endfor %}{% endif %}
   <h3>{{ _('Рекомендуемые каналы') }}</h3>{% for c in side.rec %}{{ ch(c) }}{% else %}<p class="muted" style="margin:6px 12px">{{ _('Сейчас никто не стримит') }}</p>{% endfor %}
   <div class="sfoot"><a href="/privacy">{{ _('Конфиденциальность') }}</a><a href="/reports">{{ _('Жалобы') }}</a><a href="/feedback">{{ _('Отзыв') }}</a>
     <span>{% for k, n in langs.items() %}<a class="{{ 'on' if k == lang }}" href="/lang/{{ k }}?next={{ request.full_path|urlencode }}" title="{{ n }}">{{ 'KZ' if k == 'kk' else k|upper }}</a>{% endfor %}</span></div>
-</aside><main>
+</aside><div class="scrim" id="scrim"></div><main>
 {% for cat, msg in get_flashed_messages(with_categories=true) %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
 <div class="wrap">{% block body %}{% endblock %}</div></main></div>
 <script>
@@ -2480,12 +2928,12 @@ function preview(th) {
   v.muted = true; v.defaultMuted = true; v.autoplay = true; v.playsInline = true;
   v.setAttribute('muted', ''); v.setAttribute('playsinline', '');
   v.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .3s;pointer-events:none';
-  v.addEventListener('playing', () => { v.style.opacity = 1; });
+  v.addEventListener('playing', () => { v.style.opacity = 1; th.classList.add('on'); });
   th.insertBefore(v, th.firstChild);
   let pc = null, dead = false;
   function stop() {
     if (pc) { pc.onconnectionstatechange = null; pc.close(); pc = null; }
-    v.srcObject = null; v.style.opacity = 0;
+    v.srcObject = null; v.style.opacity = 0; th.classList.remove('on');
   }
   function retry() { stop(); if (!dead) { setTimeout(run, 6000); } }
   async function run() {
@@ -2579,7 +3027,10 @@ if (window.RTCPeerConnection && matchMedia('(hover:hover)').matches) {
     document.querySelectorAll('details.menu[open]').forEach(d => { if (!d.contains(e.target)) d.removeAttribute('open'); });
     const c = e.target.closest('[data-copy],[data-copy-from]');
     if (c) {
-      if (c.dataset.copy === 'url') copyText(location.href);
+      if (c.dataset.copy === 'url') {  // на телефоне открываем системное окно «Поделиться», на компьютере копируем ссылку
+        if (navigator.share && matchMedia('(pointer:coarse)').matches) navigator.share({title: document.title, url: location.href}).catch(() => {});
+        else copyText(location.href);
+      }
       else { const el = document.getElementById(c.dataset.copyFrom); if (el) { el.select(); copyText(el.value); } }
     }
   });
@@ -2592,8 +3043,8 @@ if (window.RTCPeerConnection && matchMedia('(hover:hover)').matches) {
     try {
       const r = await fetch(f.action, {method: 'POST', headers: {'X-Requested-With': 'fetch'}});
       const d = await r.json();
-      if (d.login) { location.href = '/login'; return; }
-      toast(d.msg, d.ok ? 'ok' : 'err');
+      if (d.login) { location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search); return; }
+      toast(d.msg || d.error, d.ok ? 'ok' : 'err');
       if (d.ok) {
         b.className = 'btn' + (d.following ? ' ghost' : '');
         b.innerHTML = '&#9829; ' + (d.following ? L('Отписаться') : L('Подписаться'));
@@ -2613,15 +3064,139 @@ if (window.RTCPeerConnection && matchMedia('(hover:hover)').matches) {
     const on = document.body.classList.toggle('sc');
     try { localStorage.setItem('sc', on ? '1' : '0'); } catch (e) {}
   };
+  // показать или скрыть пароль
+  document.addEventListener('click', e => {
+    const b = e.target.closest('.pwt'); if (!b) return;
+    const i = b.parentNode.querySelector('input'); const show = i.type === 'password';
+    i.type = show ? 'text' : 'password'; b.classList.toggle('on', show);
+    b.setAttribute('aria-label', show ? L('Скрыть пароль') : L('Показать пароль')); b.title = b.getAttribute('aria-label');
+  });
+})();
+</script>
+<script>
+// время со страницы (тег time.lt, там UTC) пишем по часам зрителя
+window.localTimes = function (root) {
+  (root || document).querySelectorAll('time.lt').forEach(el => {
+    const t = Date.parse(el.getAttribute('datetime')); if (isNaN(t)) return;
+    el.textContent = fmtTs(t / 1000, el.dataset.f); el.title = fmtTs(t / 1000, 'dts');
+  });
+};
+localTimes();
+// мобильное меню: боковая панель выезжает слева
+(function () {
+  const b = document.getElementById('burger'), scrim = document.getElementById('scrim');
+  if (!b) return;
+  function set(on) {
+    document.body.classList.toggle('drawer', on); b.setAttribute('aria-expanded', on ? 'true' : 'false');
+    if (on) { document.body.classList.remove('sc'); }
+    else { try { if (localStorage.getItem('sc') === '1') document.body.classList.add('sc'); } catch (e) {} }
+  }
+  b.onclick = () => set(!document.body.classList.contains('drawer'));
+  scrim.onclick = () => set(false);
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && document.body.classList.contains('drawer')) set(false); });
+  addEventListener('resize', () => { if (innerWidth > 1000 && document.body.classList.contains('drawer')) set(false); });
+})();
+// подсказки под строкой поиска: каналы и категории по мере ввода
+(function () {
+  const f = document.querySelector('header .search'); if (!f || !window.fetch) return;
+  const inp = f.querySelector('input'), box = document.createElement('div');
+  box.className = 'sugg'; box.hidden = true; box.setAttribute('role', 'listbox'); f.append(box);
+  let tm = null, seq = 0, items = [], sel = -1;
+  const mk = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt !== undefined) e.textContent = txt; return e; };
+  function close() { box.hidden = true; sel = -1; mark(); }
+  function mark() { items.forEach((a, i) => a.classList.toggle('sel', i === sel)); }
+  function row(href, icon, title, sub, live, extra) {
+    const a = mk('a', 'sch' + (live ? ' on' : '')); a.href = href; a.setAttribute('role', 'option');
+    const sp = mk('span'); sp.append(mk('b', '', title), mk('small', '', sub));
+    a.append(icon, sp); if (extra) a.append(extra);
+    box.append(a); items.push(a);
+  }
+  async function load() {
+    const t = inp.value.trim(), my = ++seq;
+    if (!t) { box.innerHTML = ''; items = []; close(); return; }
+    let d;
+    try { const r = await fetch('/api/suggest?q=' + encodeURIComponent(t)); if (!r.ok) return; d = await r.json(); } catch (e) { return; }
+    if (my !== seq) return;
+    box.innerHTML = ''; items = []; sel = -1;
+    if (d.ch.length) {
+      box.append(mk('h4', '', L('Каналы')));
+      d.ch.forEach(c => {
+        const av = mk('i', 'av'); av.style.setProperty('--h', (c.id * 47) % 360);
+        if (c.av) av.style.background = "url('/static/" + c.av + "') center/cover"; else av.textContent = c.n.slice(0, 1).toUpperCase();
+        let em = null;
+        if (c.live) { em = mk('em'); em.append(mk('u'), document.createTextNode(c.v)); }
+        row('/u/' + encodeURIComponent(c.n), av, c.n, c.live ? (c.c || L('В эфире')) : L('Не в сети'), c.live, em);
+      });
+    }
+    if (d.cat.length) {
+      box.append(mk('h4', '', L('Категории')));
+      d.cat.forEach(c => row('/category/' + c.id, mk('i', 'ci', c.ic), c.n, c.live ? c.v + ' ' + L('зрителей') : L('Нет эфиров'), true));
+    }
+    if (!items.length) box.append(mk('h4', '', L('Ничего не найдено')));
+    const all = mk('a', 'all', L('Все результаты по запросу') + ' «' + t + '»'); all.href = '/search?q=' + encodeURIComponent(t);
+    box.append(all); items.push(all);
+    box.hidden = false;
+  }
+  inp.addEventListener('input', () => { clearTimeout(tm); tm = setTimeout(load, 160); });
+  inp.addEventListener('keydown', e => {
+    if (box.hidden || !items.length) return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); sel = (sel + 1) % items.length; mark(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); sel = (sel - 1 + items.length) % items.length; mark(); }
+    else if (e.key === 'Enter' && sel >= 0) { e.preventDefault(); location.href = items[sel].href; }
+    else if (e.key === 'Escape') { close(); }
+  });
+  inp.addEventListener('focus', () => { if (inp.value.trim() && items.length) box.hidden = false; });
+  document.addEventListener('click', e => { if (!f.contains(e.target)) close(); });
+})();
+// колокольчик обновляется сам: число непрочитанных, список и заголовок вкладки
+(function () {
+  const bell = document.querySelector('details.bell'); if (!bell || !window.fetch) return;
+  const sum = bell.querySelector('summary'), dd = bell.querySelector('.nd'), base = document.title;
+  let last = null;
+  function badge(n) {
+    let b = sum.querySelector('.nb');
+    if (n > 0) { if (!b) { b = document.createElement('b'); b.className = 'nb'; sum.append(b); } b.textContent = n < 10 ? n : '9+'; }
+    else if (b) { b.remove(); }
+    document.title = (n > 0 ? '(' + (n < 10 ? n : '9+') + ') ' : '') + base;
+  }
+  function list(rows) {
+    dd.querySelectorAll('.nt, p.muted').forEach(el => el.remove());
+    const foot = dd.querySelector('.nf');
+    if (!rows.length) {
+      const p = document.createElement('p'); p.className = 'muted'; p.style.cssText = 'padding:12px 14px;margin:0';
+      p.textContent = L('Пока тихо. Здесь появятся эфиры твоих подписок.'); dd.insertBefore(p, foot); return;
+    }
+    rows.forEach(r => {
+      const a = document.createElement('a'); a.className = 'nt' + (r.new ? ' new' : ''); a.href = '/n/' + r.id;
+      const s = document.createElement('span'); s.textContent = r.x; const sm = document.createElement('small'); sm.textContent = r.a;
+      a.append(s, sm); dd.insertBefore(a, foot);
+    });
+  }
+  async function tick() {
+    if (document.hidden || bell.open) return;
+    try {
+      const r = await fetch('/api/notif', {cache: 'no-store'}); if (!r.ok) return;
+      const d = await r.json();
+      if (last !== null && d.unread > last && d.rows.length && d.rows[0].new) toast(d.rows[0].x);
+      last = d.unread; badge(d.unread); list(d.rows);
+    } catch (e) {}
+  }
+  const nb = sum.querySelector('.nb'); last = nb ? (parseInt(nb.textContent, 10) || 0) : 0; badge(last);
+  setInterval(tick, 45000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 })();
 </script>
 </body></html>"""
 
-CARDS = r"""{% macro av(n, i, img='', c='') %}<i class="av {{ c }}" style="--h:{{ (i * 47) % 360 }}{% if img %};background:url('/static/{{ img }}') center/cover{% endif %}">{% if not img %}{{ n[:1]|upper }}{% endif %}</i>{% endmacro %}
+CARDS = r"""{% macro av(n, i, img='', c='') %}<i class="av {{ c }}" style="--h:{{ (i * 47) % 360 }}{% if img %};background:url('/static/{{ img }}') center/cover,hsl(var(--h),55%,42%){% endif %}">{% if not img %}{{ n[:1]|upper }}{% endif %}</i>{% endmacro %}
+{# обложка эфира; если файл пропал, под ней видна обычная обложка, а не чёрный прямоугольник #}
+{% macro cover(c) %}{% if c %};background:url('/static/{{ c }}') center/cover,url('/static/default_cover.png') center/cover #2390ff{% endif %}{% endmacro %}
+{# поле пароля с кнопкой «показать» #}
+{% macro pw(name, ac) %}<div class="pw"><input name="{{ name }}" type="password" required autocomplete="{{ ac }}"><button type="button" class="pwt" aria-label="{{ _('Показать пароль') }}" title="{{ _('Показать пароль') }}"><svg viewBox="0 0 24 24"><path d="M12 5C7 5 3.2 8.6 2 12c1.2 3.4 5 7 10 7s8.8-3.6 10-7c-1.2-3.4-5-7-10-7zm0 11a4 4 0 1 1 0-8 4 4 0 0 1 0 8zm0-6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"/></svg></button></div>{% endmacro %}
 {% macro cards(items, live) %}
 <div class="grid">{% for s in items %}
   <div class="card">
-    <a class="thumb" href="/stream/{{ s.id }}"{% if live %} data-streamer="{{ s.streamer_id }}"{% endif %} style="--h:{{ (s.id * 47) % 360 }}{% if s.cover %};background:url('/static/{{ s.cover }}') center/cover{% endif %}">
+    <a class="thumb" href="/stream/{{ s.id }}"{% if live %} data-streamer="{{ s.streamer_id }}"{% endif %} style="--h:{{ (s.id * 47) % 360 }}{{ cover(s.cover) }}" aria-label="{{ s.title }}">
       <span class="badge {{ '' if live else 'off' }}">{{ _('В эфире') if live else _('Запись') }}</span><span class="vw">{% if live %}{{ s.viewers }} {{ _('зрителей') }}{% else %}{{ s.views }} {{ _('просмотров') }}{% endif %}</span></a>
     <div class="info"><a href="/u/{{ s.nickname }}">{{ av(s.nickname, s.streamer_id, s.avatar) }}</a>
       <div><b><a href="/stream/{{ s.id }}">{{ s.title }}</a></b>
@@ -2630,14 +3205,15 @@ CARDS = r"""{% macro av(n, i, img='', c='') %}<i class="av {{ c }}" style="--h:{
   </div>{% endfor %}
 </div>{% endmacro %}
 {% macro cats(items) %}<div class="cats">{% for c in items %}
-  <a class="cc" href="/category/{{ c.id }}"><div class="art" style="--h:{{ (c.id * 67) % 360 }}{% if c.cover %};background:url('{{ c.cover if c.cover.startswith('http') else '/static/' ~ c.cover }}') center/cover{% endif %}">{% if not c.cover %}<span class="ic">{{ c.icon }}</span>{{ _(c.name) }}{% endif %}</div>
+  <a class="cc" href="/category/{{ c.id }}"><div class="art" style="--h:{{ (c.id * 67) % 360 }}{% if c.cover %};background:url('{{ c.cover if c.cover.startswith('http') else '/static/' ~ c.cover }}') center/cover,linear-gradient(160deg,hsl(var(--h),70%,48%),hsl(calc(var(--h) + 50),70%,18%)){% endif %}">{% if not c.cover %}<span class="ic">{{ c.icon }}</span>{{ _(c.name) }}{% endif %}</div>
     <b>{{ _(c.name) }}</b><span class="muted">{{ (c.viewers ~ _(' зрителей')) if c.live else _('Нет эфиров') }}</span></a>{% endfor %}
 </div>{% endmacro %}"""
 
-HOME = r"""{% extends "base.html" %}{% from "cards.html" import cards, cats, av %}
+HOME = r"""{% extends "base.html" %}{% from "cards.html" import cards, cats, av, cover %}
+{% block head %}<meta property="og:type" content="website"><meta property="og:site_name" content="StreamHub"><meta property="og:title" content="StreamHub"><meta property="og:description" content="{{ _('StreamHub: прямые эфиры, чат, донаты и записи трансляций. Смотри стримы или запусти свой.') }}"><meta property="og:image" content="{{ url_for('static', filename='default_cover.png', _external=True) }}"><link rel="canonical" href="{{ url_for('home', _external=True) }}">{% endblock %}
 {% block body %}<div class="cols"><div>
   {% if hero %}<section class="hero">
-    <a class="thumb" href="/stream/{{ hero.id }}" data-streamer="{{ hero.streamer_id }}" style="--h:{{ (hero.id * 47) % 360 }}{% if hero.cover %};background:url('/static/{{ hero.cover }}') center/cover{% endif %}"><span class="badge">{{ _('В эфире') }}</span><span class="vw">{{ hero.viewers }} {{ _('зрителей') }}</span></a>
+    <a class="thumb" href="/stream/{{ hero.id }}" data-streamer="{{ hero.streamer_id }}" style="--h:{{ (hero.id * 47) % 360 }}{{ cover(hero.cover) }}" aria-label="{{ hero.title }}"><span class="badge">{{ _('В эфире') }}</span><span class="vw">{{ hero.viewers }} {{ _('зрителей') }}</span></a>
     <div class="hero-i">
       <div class="who"><a href="/u/{{ hero.nickname }}">{{ av(hero.nickname, hero.streamer_id, hero.avatar, "lg") }}</a>
         <div><b>{{ hero.nickname }}</b><br><a class="tag" href="/category/{{ hero.cat_id }}">{{ _(hero.category) }}</a></div></div>
@@ -2657,22 +3233,26 @@ HOME = r"""{% extends "base.html" %}{% from "cards.html" import cards, cats, av 
   </div></aside></div>{% endblock %}
 """
 
-AUTH = r"""{% extends "base.html" %}{% block body %}
+AUTH = r"""{% extends "base.html" %}{% from "cards.html" import pw %}{% block body %}
 <form class="panel narrow" method="post">
   <h1>{{ title }}</h1>
-  <label>{{ _('Логин') }}</label><input name="name" required maxlength="50" autocomplete="username">
-  <label>{{ _('Пароль') }}</label><input name="password" type="password" required autocomplete="{{ 'new-password' if reg else 'current-password' }}">
-  {% if reg %}<label>{{ _('Повтори пароль') }}</label><input name="password2" type="password" required autocomplete="new-password">{% endif %}
+  <input type="hidden" name="next" value="{{ nxt }}">
+  <label for="f-name">{{ _('Логин') }}</label><input id="f-name" name="name" required maxlength="50" autocomplete="username" autocapitalize="off" spellcheck="false" autofocus>
+  {# правило ника только подсказка: проверяет его ограничение в базе (ПР11), форма не блокирует #}
+  {% if reg %}<p class="muted hint">{{ _(NICK_RULE) }}</p>{% endif %}
+  <label>{{ _('Пароль') }}</label>{{ pw('password', 'new-password' if reg else 'current-password') }}
+  {% if reg %}<label>{{ _('Повтори пароль') }}</label>{{ pw('password2', 'new-password') }}{% endif %}
   <button class="btn" style="width:100%">{{ title }}</button>
   <p class="muted">{{ hint|safe }}</p>
 </form>{% endblock %}"""
 
-STREAM = r"""{% extends "base.html" %}{% from "cards.html" import av %}
+STREAM = r"""{% extends "base.html" %}{% from "cards.html" import av, cover %}
 {% block title %}{{ s.title }} - {{ s.nickname }} - StreamHub{% endblock %}
-{% block head %}<meta property="og:type" content="video.other"><meta property="og:title" content="{{ s.nickname }}: {{ s.title }}"><meta property="og:description" content="{{ _('{c} на StreamHub', c=_(s.category)) }}"><meta property="og:image" content="{{ url_for('static', filename=(s.cover or 'default_cover.png'), _external=True) }}">{% endblock %}
+{% block desc %}{{ s.nickname }}: {{ s.title }}. {{ _('{c} на StreamHub', c=_(s.category)) }}{% endblock %}
+{% block head %}<meta property="og:type" content="video.other"><meta property="og:site_name" content="StreamHub"><meta property="og:title" content="{{ s.nickname }}: {{ s.title }}"><meta property="og:description" content="{{ _('{c} на StreamHub', c=_(s.category)) }}"><meta property="og:image" content="{{ url_for('static', filename=(s.cover or 'default_cover.png'), _external=True) }}"><meta name="twitter:card" content="summary_large_image">{% endblock %}
 {% block body %}
 <div class="watch" id="watch"><div class="wl">
-  <div class="player" id="player" style="--h:{{ (s.id * 47) % 360 }}{% if s.cover %};background:url('/static/{{ s.cover }}') center/cover{% endif %}">
+  <div class="player" id="player" style="--h:{{ (s.id * 47) % 360 }}{{ cover(s.cover) }}">
     <span class="badge {{ '' if live else 'off' }}">{{ _('В эфире') if live else _('Эфир завершён') }}</span>{{ _(s.category) }}
     <div class="alertbox" id="alertbox"></div>
     {% if live %}<video id="v" autoplay muted playsinline style="opacity:0;position:absolute;inset:0;width:100%;height:100%;background:#000;border-radius:10px"></video>
@@ -2696,7 +3276,7 @@ STREAM = r"""{% extends "base.html" %}{% from "cards.html" import av %}
           {% if live %}<span class="lv"><u></u><b id="vn">{{ s.viewers }}</b>&nbsp;{{ _('зрителей') }}</span><span title="{{ _('Время в эфире') }}">&#9202; <b id="up">{{ s.elapsed|dur }}</b></span>
           {% else %}<span><b>{{ s.views }}</b> {{ _('просмотров') }}</span><span>{{ _('Длительность') }} <b>{{ s.elapsed|dur }}</b></span>{% endif %}
           <span><b data-followers>{{ s.followers }}</b> {{ _('подписчиков') }}</span>
-          <span>{{ s.started_at.strftime('%d.%m.%Y %H:%M') }}</span></div></div>
+          <span title="{{ _('Начало эфира') }}">{{ lt(s.started_at, 'dt') }}</span></div></div>
       <div class="acts">
         {% if not me or me.sid != s.streamer_id %}<form class="fol" method="post" action="/follow/{{ s.streamer_id }}"><button class="btn {{ 'ghost' if following else '' }}">&#9829; {{ _('Отписаться') if following else _('Подписаться') }}</button></form>{% endif %}
         <button class="btn ghost" type="button" data-copy="url">{{ _('Поделиться') }}</button>
@@ -2754,6 +3334,7 @@ async function whep(path) {
   if (!seen) { throw new Error('no media'); }
 }
 async function start() {
+  if (over) return;  // эфир завершён: больше не переподключаемся
   v.onerror = null; seen = false; killRtc();
   if (window.RTCPeerConnection) {
     try { await whep(key + '_opus'); return; } catch (e) { killRtc(); }
@@ -2774,10 +3355,30 @@ function hlsPlay() {
   }
   else { msg(L('Плеер hls.js не загрузился, проверь файл static/hls.min.js.')); }
 }
-let hls = null, seen = false, tmr = null;
+let hls = null, seen = false, tmr = null, over = false;
 const P = document.getElementById('player'), big = document.getElementById('big');
 const bPlay = document.getElementById('bPlay'), bMute = document.getElementById('bMute');
 const bLive = document.getElementById('bLive'), bFs = document.getElementById('bFs'), vol = document.getElementById('vol');
+// подсказки с горячими клавишами на кнопках плеера
+[[bPlay, 'K'], [bMute, 'M'], [bFs, 'F'], [bLive, 'L']].forEach(([b, k]) => { b.title = (b.getAttribute('aria-label') || b.textContent) + ' (' + k + ')'; });
+document.getElementById('bTheatre').title = document.getElementById('bTheatre').getAttribute('aria-label');
+// стример завершил эфир: вместо чёрного экрана и попыток переподключиться показываем заставку
+window.onStreamEnd = function () {
+  if (over) return;
+  over = window.streamOver = true; seen = false; killRtc();
+  if (hls) { hls.destroy(); hls = null; }
+  v.pause(); v.removeAttribute('src'); v.style.opacity = 0; sig.style.display = 'none';
+  document.getElementById('ctl').style.display = 'none'; big.style.display = 'none';
+  const b = P.querySelector('.badge'); if (b) { b.classList.add('off'); b.textContent = L('Эфир завершён'); }
+  const o = document.createElement('div'); o.className = 'ended';
+  const t = document.createElement('div'); t.textContent = L('Эфир завершён');
+  const sm = document.createElement('small'); sm.textContent = L('Спасибо, что смотрел! Чат и запись эфира, если она велась, останутся на этой странице.');
+  const acts = document.createElement('div'); acts.className = 'acts';
+  const ch = document.createElement('a'); ch.className = 'btn'; ch.href = '/u/' + encodeURIComponent({{ s.nickname|tojson }}); ch.textContent = L('На канал');
+  const rl = document.createElement('button'); rl.type = 'button'; rl.className = 'btn ghost'; rl.textContent = L('Обновить страницу'); rl.onclick = () => location.reload();
+  acts.append(ch, rl); o.append(t, sm, acts); P.append(o);
+  const df = document.getElementById('donate'); if (df) df.hidden = true;
+};
 const I = {
   play: '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>',
   pause: '<svg viewBox="0 0 24 24"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>',
@@ -2854,10 +3455,17 @@ start();
   {% if live %}
   const vn = document.getElementById('vn'), up = document.getElementById('up'), t0 = Date.now() - {{ s.elapsed }} * 1000;
   async function ping() {
-    try { const r = await fetch('/api/ping/' + sid, {method: 'POST'}); const d = await r.json(); if (vn && d.live) vn.textContent = d.viewers; } catch (e) {}
+    try {
+      const r = await fetch('/api/ping/' + sid, {method: 'POST'}); const d = await r.json();
+      if (vn && d.live) vn.textContent = d.viewers;
+      if (!d.live && window.onStreamEnd) window.onStreamEnd();
+    } catch (e) {}
   }
-  ping(); setInterval(ping, 15000);
-  setInterval(() => { const s = Math.max(0, Math.floor((Date.now() - t0) / 1000)); up.textContent = Math.floor(s / 3600) + ':' + pad(Math.floor(s % 3600 / 60)) + ':' + pad(s % 60); }, 1000);
+  ping(); const pt = setInterval(() => { if (window.streamOver) clearInterval(pt); else ping(); }, 15000);
+  const ut = setInterval(() => {
+    if (window.streamOver) { clearInterval(ut); return; }
+    const s = Math.max(0, Math.floor((Date.now() - t0) / 1000)); up.textContent = Math.floor(s / 3600) + ':' + pad(Math.floor(s % 3600 / 60)) + ':' + pad(s % 60);
+  }, 1000);
   const bT = document.getElementById('bTheatre');
   function theatre(on) { document.body.classList.toggle('theatre', on); try { localStorage.setItem('theatre', on ? '1' : '0'); } catch (e) {} }
   bT.innerHTML = '<svg viewBox="0 0 24 24"><path d="M19 7H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2zm0 8H5V9h14v6z"/></svg>';
@@ -2880,8 +3488,8 @@ start();
     try {
       const r = await fetch(df.action, {method: 'POST', headers: {'X-Requested-With': 'fetch'}, body: new URLSearchParams(new FormData(df))});
       const d = await r.json();
-      if (d.login) { location.href = '/login'; return; }
-      toast(d.msg, d.ok ? 'ok' : 'err');
+      if (d.login) { location.href = '/login?next=' + encodeURIComponent(location.pathname); return; }
+      toast(d.msg || d.error, d.ok ? 'ok' : 'err');
       if (d.ok) df.reset();
     } catch (err) { toast(L('Нет связи с сервером'), 'err'); }
   };
@@ -2890,13 +3498,13 @@ start();
 </script>{% endblock %}
 """
 
-PROFILE = r"""{% extends "base.html" %}{% block body %}
+PROFILE = r"""{% extends "base.html" %}{% from "cards.html" import av %}{% block title %}{{ _('Мой профиль') }} - StreamHub{% endblock %}{% block body %}
 <h1>{{ _('Мой профиль') }}</h1><div class="cols"><div class="panel"><h2>{{ _('Мои донаты') }}</h2>{% if dons %}<p class="muted">{{ _('Всего отправлено:') }} <b>{{ total|money }} ₸</b></p>{% endif %}
-  {% if dons %}<table><tr><th>{{ _('Стример') }}</th><th>{{ _('Стрим') }}</th><th>{{ _('Сумма') }}</th></tr>
-  {% for d in dons %}<tr><td>{{ d.nickname }}</td><td>{{ d.title }}</td><td>{{ d.amount|money }} ₸</td></tr>{% endfor %}</table>
+  {% if dons %}<table><tr><th>{{ _('Когда') }}</th><th>{{ _('Стример') }}</th><th>{{ _('Стрим') }}</th><th>{{ _('Сумма') }}</th><th>{{ _('Сообщение') }}</th></tr>
+  {% for d in dons %}<tr><td class="muted">{{ lt(d.created_at, 'dmt') }}</td><td><a href="/u/{{ d.nickname|urlencode }}">{{ d.nickname }}</a></td><td><a href="/stream/{{ d.stream_id }}">{{ d.title }}</a></td><td>{{ d.amount|money }} ₸</td><td>{{ d.message or '' }}</td></tr>{% endfor %}</table>
   {% else %}<p class="muted">{{ _('Ты пока никого не поддержал. Открой любой эфир и отправь донат.') }}</p>{% endif %}</div>
 <div class="panel"><h2>{{ _('Подписки') }}</h2>
-  {% for f in follows %}<div class="row"><span>{{ f.nickname }}</span>
+  {% for f in follows %}<div class="row" style="align-items:center"><a href="/u/{{ f.nickname|urlencode }}" style="display:flex;gap:10px;align-items:center">{{ av(f.nickname, f.id, f.avatar) }}<span>{{ f.nickname }}<br><small class="muted">{{ _('подписка с {d}', d=lt(f.followed_at, 'd'))|safe }}</small></span></a>
     {% if f.live_id %}<a class="btn live" href="/stream/{{ f.live_id }}">{{ _('В эфире') }}</a>{% endif %}</div>
   {% else %}<p class="muted">{{ _('Подписок пока нет.') }}</p>{% endfor %}</div></div>{% endblock %}"""
 
@@ -2936,7 +3544,7 @@ STUDIO = r"""{% extends "base.html" %}{% block title %}{{ _('Студия - Stre
     <div class="chips">{% for m in mods %}<span class="chipx">{{ m.username }}<form method="post" action="/studio/mod/remove/{{ m.id }}"><button title="{{ _('Убрать из модераторов') }}">&times;</button></form></span>{% else %}<span class="muted">{{ _('Пока никого. Модератор удаляет сообщения и банит нарушителей.') }}</span>{% endfor %}</div>
     <form method="post" action="/studio/mod/add" style="display:flex;gap:8px;margin-top:12px"><input name="name" placeholder="{{ _('Ник зрителя') }}" required style="margin:0"><button class="btn">{{ _('Добавить') }}</button></form>
     {% if appeals %}<h2 style="margin-top:18px" id="appeals">{{ _('Обжалования банов') }}</h2>
-      {% for ap in appeals %}<div style="border-bottom:1px solid var(--line);padding:8px 0"><b>{{ ap.username }}</b> <span class="muted">{{ ap.created_at|dt('%d.%m %H:%M') }}</span>
+      {% for ap in appeals %}<div style="border-bottom:1px solid var(--line);padding:8px 0"><b>{{ ap.username }}</b> <span class="muted">{{ lt(ap.created_at, 'dmt') }}</span>
         <p style="margin:4px 0 8px;white-space:pre-wrap">{{ ap.text }}</p>
         <div class="acts"><form method="post" action="/studio/appeal/{{ ap.id }}/accept"><button class="btn">{{ _('Снять бан') }}</button></form>
           <form method="post" action="/studio/appeal/{{ ap.id }}/reject"><button class="btn ghost">{{ _('Отклонить') }}</button></form></div></div>{% endfor %}{% endif %}
@@ -2953,9 +3561,15 @@ STUDIO = r"""{% extends "base.html" %}{% block title %}{{ _('Студия - Stre
   <label>{{ _('Длительность') }}</label><select name="minutes"><option value="1">{{ _('1 минута') }}</option><option value="2" selected>{{ _('2 минуты') }}</option><option value="5">{{ _('5 минут') }}</option><option value="10">{{ _('10 минут') }}</option></select>
   <button class="btn">{{ _('Запустить опрос') }}</button></form>{% endif %}{% endif %}
 <div class="panel"><h2>{{ _('Как транслировать в OBS') }}</h2>
-  <div class="row"><span>{{ _('Сервер') }}</span><b>rtmp://{{ request.host.split(':')[0] }}</b></div>
-  <div class="row"><span>{{ _('Ключ потока') }}</span><b style="word-break:break-all">streamer_{{ me.sid }}?user=s&amp;pass={{ key }}</b></div>
-  <p class="muted">{{ _('В OBS: Настройки, Вещание, Сервис: Свой. Сначала должен работать mediamtx, затем начни эфир здесь и нажми «Запустить трансляцию» в OBS.') }}</p>
+  <label for="srv">{{ _('Сервер') }}</label>
+  <div class="copy"><input id="srv" readonly value="rtmp://{{ request.host.split(':')[0] }}"><button class="btn ghost" type="button" data-copy-from="srv">{{ _('Копировать') }}</button></div>
+  <label for="skey">{{ _('Ключ потока') }}</label>
+  {# ключ скрыт: студию часто показывают на стриме, а с ключом любой может вещать на твой канал #}
+  <div class="copy"><input id="skey" type="password" readonly autocomplete="off" value="streamer_{{ me.sid }}?user=s&pass={{ key }}"><button class="btn ghost" type="button" id="skeyshow">{{ _('Показать') }}</button><button class="btn" type="button" data-copy-from="skey">{{ _('Копировать') }}</button></div>
+  <p class="muted">{{ _('В OBS: Настройки, Вещание, Сервис: Свой. Сначала должен работать mediamtx, затем начни эфир здесь и нажми «Запустить трансляцию» в OBS.') }} {{ _('Никому не показывай ключ: с ним можно вещать на твой канал.') }}</p>
+  <h2 style="margin-top:18px">{{ _('Предпросмотр сигнала') }}</h2>
+  <div class="thumb prev" data-streamer="{{ me.sid }}" style="--h:{{ (me.sid * 47) % 360 }}"><span class="badge off">{{ _('Нет сигнала') }}</span><span class="nosig">{{ _('Запусти трансляцию в OBS, и здесь появится картинка') }}</span></div>
+  <p class="muted">{{ _('Здесь видно, что приходит из OBS (без звука). Так можно проверить сигнал до начала эфира.') }}</p>
   <form method="post" action="/studio/key/reset" data-confirm="{{ _('Сбросить ключ потока? Старый ключ перестанет работать, и его нужно будет заменить в OBS.') }}"><button class="btn ghost">{{ _('Сбросить ключ потока') }}</button></form></div>
 <div class="panel"><h2>{{ _('Алерты в OBS') }}</h2>
   <p class="muted">{{ _('В OBS добавь источник «Браузер», вставь эту ссылку и поставь размер 800 на 300. Когда кто-то задонатит или подпишется, на стриме появится анимация. Ссылка секретная, не показывай её никому.') }}</p>
@@ -2964,15 +3578,21 @@ STUDIO = r"""{% extends "base.html" %}{% block title %}{{ _('Студия - Stre
   <div class="panel"><h2>{{ _('Мои стримы') }}</h2>
     <table><tr><th>{{ _('Название') }}</th><th>{{ _('Категория') }}</th><th>{{ _('Начало') }}</th><th>{{ _('Статус') }}</th><th>{{ _('Пик') }}</th><th>{{ _('Просмотров') }}</th></tr>
     {% for s in streams %}<tr><td><a href="/stream/{{ s.id }}">{{ s.title }}</a></td><td>{{ _(s.category) }}</td>
-      <td>{{ s.started_at.strftime('%d.%m %H:%M') }}</td><td>{{ _('в эфире') if not s.ended_at else _('завершён') }}</td><td>{{ s.peak_viewers }}</td><td>{{ s.views }}</td></tr>
+      <td>{{ lt(s.started_at, 'dmt') }}</td><td>{{ _('в эфире') if not s.ended_at else _('завершён') }}</td><td>{{ s.peak_viewers }}</td><td>{{ s.views }}</td></tr>
     {% else %}<tr><td colspan="6" class="muted">{{ _('Стримов пока нет, запусти первый.') }}</td></tr>{% endfor %}</table></div>
   <div class="panel"><h2>{{ _('Последние донаты') }}</h2>
     <table><tr><th>{{ _('Зритель') }}</th><th>{{ _('Сумма') }}</th><th>{{ _('Сообщение') }}</th><th>{{ _('Стрим') }}</th></tr>
     {% for d in dons %}<tr><td>{{ d.username }}</td><td>{{ d.amount|money }} ₸</td><td>{{ d.message or '' }}</td><td>{{ d.title }}</td></tr>
     {% else %}<tr><td colspan="4" class="muted">{{ _('Донатов пока нет.') }}</td></tr>{% endfor %}</table></div>
 </div><aside><div class="panel"><h2>{{ _('Подписчики') }}</h2>
-  {% for f in fol %}<div class="row"><span>{{ f.username }}</span><span class="muted">{{ f.followed_at.strftime('%d.%m') }}</span></div>
+  {% for f in fol %}<div class="row"><span>{{ f.username }}</span><span class="muted">{{ lt(f.followed_at, 'dm') }}</span></div>
   {% else %}<p class="muted">{{ _('Пока никого.') }}</p>{% endfor %}</div></aside></div>
+<script>
+(function () {  // показать или скрыть ключ потока
+  const k = document.getElementById('skey'), b = document.getElementById('skeyshow');
+  b.onclick = () => { const show = k.type === 'password'; k.type = show ? 'text' : 'password'; b.textContent = show ? L('Скрыть') : L('Показать'); };
+})();
+</script>
 {% if cur %}<script>
 (function () {
   const id = {{ cur.id }}, t0 = Date.now() - {{ cur.elapsed }} * 1000, pad = n => String(n).padStart(2, '0');
@@ -3001,7 +3621,7 @@ STATS = r"""{% extends "base.html" %}{% block title %}{{ _('Статистика
 </div>
 <div class="panel"><table><tr><th>{{ _('Эфир') }}</th><th>{{ _('Категория') }}</th><th>{{ _('Начало') }}</th><th>{{ _('Пик') }}</th><th>{{ _('Донатов') }}</th><th>{{ _('Сумма') }}</th><th>{{ _('Донатеры') }}</th></tr>
   {% for r in rows %}<tr><td><a href="/stream/{{ r.id }}">{{ r.title }}</a></td><td>{{ _(r.category) }}</td>
-    <td>{{ r.started_at.strftime('%d.%m %H:%M') }}</td><td>{{ r.peak_viewers }}</td><td>{{ r.donations }}</td>
+    <td>{{ lt(r.started_at, 'dmt') }}</td><td>{{ r.peak_viewers }}</td><td>{{ r.donations }}</td>
     <td>{{ r.total|money }} ₸</td><td>{{ r.donors or '—' }}</td></tr>
   {% else %}<tr><td colspan="7" class="muted">{{ _('Под выбранные условия эфиров нет.') }}</td></tr>{% endfor %}</table></div>
 {% endblock %}
@@ -3022,7 +3642,7 @@ BEST = r"""{% extends "base.html" %}{% block title %}{{ _('Лучшие эфир
 </div>
 <div class="panel"><table><tr><th>{{ _('Эфир') }}</th><th>{{ _('Категория') }}</th><th>{{ _('Начало') }}</th><th>{{ _('Пик') }}</th><th>{{ _('Средний пик в категории') }}</th><th>{{ _('Сообщений в чате') }}</th></tr>
   {% for r in rows %}<tr><td><a href="/stream/{{ r.id }}">{{ r.title }}</a></td><td>{{ _(r.category) }}</td>
-    <td>{{ r.started_at.strftime('%d.%m %H:%M') }}</td>
+    <td>{{ lt(r.started_at, 'dmt') }}</td>
     <td><b>{{ r.peak_viewers }}</b>{% if avg is not none and r.peak_viewers > avg %} <span class="muted">▲</span>{% endif %}</td>
     <td>{{ r.cat_avg }}</td><td>{{ r.messages }}</td></tr>
   {% else %}<tr><td colspan="6" class="muted">{{ _('Этот зритель не писал в чат и не донатил на твоих эфирах.') if who else _('Эфиров пока нет.') }}</td></tr>{% endfor %}</table></div>
@@ -3043,11 +3663,17 @@ PRIVACY = r"""{% extends "base.html" %}{% block title %}{{ _('Конфиденц
   <h2>Cookie</h2>
   <div class="row"><span>session</span><span class="muted">{{ _('вход в аккаунт и счётчик зрителей') }}</span></div>
   <div class="row"><span>lang, theme</span><span class="muted">{{ _('выбранный язык и тема оформления') }}</span></div>
+  <div class="row"><span>{{ _('Память браузера (localStorage)') }}</span><span class="muted">{{ _('громкость плеера, настройки чата, свёрнутая панель; на сервер не отправляется') }}</span></div>
   <p class="muted">{{ _('Рекламных и следящих cookie нет. Данные не продаются и не передаются третьим лицам.') }}</p>
   <h2>{{ _('Кто видит твои данные') }}</h2>
   <p>{{ _('Ник, аватарка, канал, сообщения в чате и донаты на эфире видят все зрители. Почту и пароль не видит никто, кроме тебя. Жалобы видит только администратор сайта, обжалование бана видит стример, который выдал бан.') }}</p>
   <h2>{{ _('Как управлять') }}</h2>
   <p>{{ _('Ник, пароль, почту, аватарку и описание можно изменить или удалить в') }} <a href="/settings" style="color:var(--accent)">{{ _('настройках') }}</a>. {{ _('Чтобы удалить аккаунт целиком, напиши через') }} <a href="/feedback" style="color:var(--accent)">{{ _('форму отзыва') }}</a>.</p>
+  <h2>{{ _('Скачать свои данные') }}</h2>
+  {% if me %}<div class="dl"><a class="btn" href="/privacy/export">{{ _('Скачать мои данные') }}</a><span class="muted">{{ _('Файл JSON: аккаунт, канал, эфиры, подписки, донаты, сообщения в чате, жалобы и отзывы. Пароля в нём нет.') }}</span></div>
+  {% else %}<p class="muted">{{ _('Войди в аккаунт, и здесь появится кнопка, чтобы скачать всё, что о тебе хранится.') }}</p>{% endif %}
+  <h2>{{ _('Защита аккаунта') }}</h2>
+  <p>{{ _('Пароль хранится только в виде хэша. После 8 неверных паролей за 10 минут вход на этот ник с того же адреса закрывается на 10 минут. После смены пароля вход на других устройствах закрывается сам, а в настройках можно выйти на всех устройствах вручную.') }}</p>
 </div>{% endblock %}
 """
 
@@ -3068,7 +3694,7 @@ REPORTS = r"""{% extends "base.html" %}{% block title %}{{ _('Жалобы и о
 </div><aside>
   <div class="panel" id="appeal"><h2>{{ _('Обжаловать бан в чате') }}</h2>
     {% for b in bans %}<div style="border-bottom:1px solid var(--line);padding:8px 0 12px">
-      <b>{{ b.nickname }}</b> <span class="muted">{{ _('навсегда') if not b.expires_at else _('до {d}', d=b.expires_at|dt('%d.%m %H:%M')) }}</span>
+      <b>{{ b.nickname }}</b> <span class="muted">{{ _('навсегда') if not b.expires_at else _('до {d}', d=lt(b.expires_at, 'dmt'))|safe }}</span>
       {% if b.appeal == 'new' %}<p class="muted" style="margin:6px 0 0">{{ _('Обжалование отправлено, ждём решения стримера.') }}</p>
       {% else %}<form method="post" action="/reports/appeal/{{ b.streamer_id }}" style="margin-top:8px">
         <textarea name="text" rows="3" maxlength="1000" required placeholder="{{ _('Почему бан стоит снять') }}"></textarea>
@@ -3092,25 +3718,32 @@ FEEDBACK = r"""{% extends "base.html" %}{% block title %}{{ _('Отправит�
 
 ADMIN = r"""{% extends "base.html" %}{% block title %}{{ _('Админка - StreamHub') }}{% endblock %}{% block body %}
 <h1>{{ _('Админка') }}</h1>
+<div class="stats s4">
+  <div class="panel"><b>{{ totals.users }}</b><span class="muted">{{ _('аккаунтов') }}, {{ totals.active }} {{ _('писали в чат за неделю') }}</span></div>
+  <div class="panel"><b>{{ totals.streams }}</b><span class="muted">{{ _('эфиров') }}, {{ totals.live }} {{ _('сейчас в эфире') }}</span></div>
+  <div class="panel"><b>{{ totals.msgs }}</b><span class="muted">{{ _('сообщений в чатах') }}</span></div>
+  <div class="panel"><b>{{ totals.dons|money }} ₸</b><span class="muted">{{ _('донатов всего') }}</span></div>
+</div>
+<p class="muted" style="margin-top:-6px">{{ _('Ты модератор во всех чатах: в любом эфире и в записи наведи на сообщение, чтобы удалить его или заблокировать автора.') }}</p>
 <div class="tools">{% for k, t in REPORT_STATUS.items() %}<a class="chip {{ 'on' if k == st }}" href="/admin?status={{ k }}">{{ _(t) }} ({{ counts.get(k, 0) }})</a>{% endfor %}</div>
 <div class="panel"><h2>{{ _('Жалобы') }}</h2>
   <table><tr><th>№</th><th>{{ _('От кого') }}</th><th>{{ _('На что') }}</th><th>{{ _('Причина') }}</th><th>{{ _('Подробности') }}</th><th></th></tr>
-  {% for r in rows %}<tr><td>{{ r.id }}<br><span class="muted">{{ r.created_at|dt('%d.%m %H:%M') }}</span></td><td>{{ r.reporter }}</td>
+  {% for r in rows %}<tr><td>{{ r.id }}<br><span class="muted">{{ lt(r.created_at, 'dmt') }}</span></td><td>{{ r.reporter }}</td>
     <td>{{ _(KINDS[r.target_kind]) }}: {% if r.target_kind == 'stream' and r.target.isdigit() %}<a href="/stream/{{ r.target }}" style="color:var(--accent)">/stream/{{ r.target }}</a>{% elif r.target_kind == 'channel' %}<a href="/u/{{ r.target }}" style="color:var(--accent)">{{ r.target }}</a>{% else %}{{ r.target }}{% endif %}</td>
     <td>{{ _(REASONS[r.reason]) }}</td><td>{{ r.details or '' }}</td>
     <td>{% if r.status == 'new' %}<div class="acts"><form method="post" action="/admin/report/{{ r.id }}/resolved"><button class="btn">{{ _('Решена') }}</button></form><form method="post" action="/admin/report/{{ r.id }}/rejected"><button class="btn ghost">{{ _('Отклонить') }}</button></form></div>{% endif %}</td></tr>
   {% else %}<tr><td colspan="6" class="muted">{{ _('Жалоб нет.') }}</td></tr>{% endfor %}</table></div>
 <div class="panel" id="cstats"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h2 style="margin:0">{{ _('Статистика категорий') }}</h2>
-  <form method="post" action="/admin/refresh-stats" style="display:flex;gap:10px;align-items:center"><span class="muted">{{ _('Данные на') }} {{ cstats[0].refreshed_at|dt('%d.%m.%Y %H:%M:%S') if cstats else '-' }}</span><button class="btn ghost">{{ _('Обновить') }}</button></form></div>
+  <form method="post" action="/admin/refresh-stats" style="display:flex;gap:10px;align-items:center"><span class="muted">{{ _('Данные на') }} {{ lt(cstats[0].refreshed_at, 'dts') if cstats else '-' }}</span><button class="btn ghost">{{ _('Обновить') }}</button></form></div>
   <table style="margin-top:8px"><tr><th>{{ _('Категория') }}</th><th>{{ _('Эфиров') }}</th><th>{{ _('Стримеров') }}</th><th>{{ _('Просмотров') }}</th><th>{{ _('Лучший пик') }}</th><th>{{ _('Донаты, ₸') }}</th></tr>
   {% for c in cstats %}<tr><td>{{ _(c.category) }}</td><td>{{ c.streams }}</td><td>{{ c.streamers }}</td><td>{{ c.views }}</td><td>{{ c.best_peak }}</td><td>{{ c.donations|money }}</td></tr>{% endfor %}</table></div>
 <div class="panel"><h2>{{ _('Отзывы') }}</h2>
-  {% for f in fb %}<div style="border-bottom:1px solid var(--line);padding:8px 0"><b>{{ f.username or '—' }}</b> {% if f.rating %}<span style="color:#f5c518">{{ '★' * f.rating }}</span>{% endif %} <span class="muted">{{ f.created_at|dt('%d.%m.%Y %H:%M') }}</span><p style="margin:4px 0 0;white-space:pre-wrap">{{ f.text }}</p></div>
+  {% for f in fb %}<div style="border-bottom:1px solid var(--line);padding:8px 0"><b>{{ f.username or '—' }}</b> {% if f.rating %}<span style="color:#f5c518">{{ '★' * f.rating }}</span>{% endif %} <span class="muted">{{ lt(f.created_at, 'dt') }}</span><p style="margin:4px 0 0;white-space:pre-wrap">{{ f.text }}</p></div>
   {% else %}<p class="muted" style="margin:0">{{ _('Отзывов пока нет.') }}</p>{% endfor %}</div>
 {% endblock %}
 """
 
-SETTINGS = r"""{% extends "base.html" %}{% from "cards.html" import av %}{% block body %}
+SETTINGS = r"""{% extends "base.html" %}{% from "cards.html" import av, pw %}{% block title %}{{ _('Настройки') }} - StreamHub{% endblock %}{% block body %}
 <h1>{{ _('Настройки') }}</h1>
 <div style="max-width:560px">
   <div class="panel"><h2>{{ _('Аватарка') }}</h2>
@@ -3120,7 +3753,7 @@ SETTINGS = r"""{% extends "base.html" %}{% from "cards.html" import av %}{% bloc
       <button class="btn">{{ _('Загрузить') }}</button>
       {% if img.avatar %}<button class="btn ghost" name="action" value="reset" formnovalidate>{{ _('Сбросить') }}</button>{% endif %}</form></div>
   <div class="panel"><h2>{{ _('Баннер канала') }}</h2>
-    <div class="banner" style="height:110px;margin-bottom:12px;--h:{{ (a.sid * 47) % 360 }}{% if img.banner %};background:url('/static/{{ img.banner }}') center/cover{% endif %}"></div>
+    <div class="banner" style="height:110px;margin-bottom:12px;--h:{{ (a.sid * 47) % 360 }}{% if img.banner %};background:url('/static/{{ img.banner }}') center/cover,linear-gradient(120deg,hsl(var(--h),60%,35%),#0e0e10){% endif %}"></div>
     <form method="post" action="/settings/image/banner" enctype="multipart/form-data">
       <input type="file" name="file" accept="image/*" required>
       <button class="btn">{{ _('Загрузить') }}</button>
@@ -3139,11 +3772,16 @@ SETTINGS = r"""{% extends "base.html" %}{% from "cards.html" import av %}{% bloc
 
   <form class="panel" method="post" action="/settings/password">
     <h2>{{ _('Пароль') }}</h2>
-    <label>{{ _('Текущий пароль') }}</label><input name="old" type="password" required autocomplete="current-password">
-    <label>{{ _('Новый пароль') }}</label><input name="new" type="password" required autocomplete="new-password">
-    <label>{{ _('Повтори новый пароль') }}</label><input name="new2" type="password" required autocomplete="new-password">
+    <label>{{ _('Текущий пароль') }}</label>{{ pw('old', 'current-password') }}
+    <label>{{ _('Новый пароль') }}</label>{{ pw('new', 'new-password') }}
+    <label>{{ _('Повтори новый пароль') }}</label>{{ pw('new2', 'new-password') }}
     <button class="btn">{{ _('Сменить пароль') }}</button>
+    <p class="muted" style="margin-bottom:0">{{ _('После смены пароля на других устройствах нужно будет войти заново.') }}</p>
   </form>
+
+  <div class="panel"><h2>{{ _('Вход на других устройствах') }}</h2>
+    <p class="muted">{{ _('Входил с чужого компьютера или потерял телефон? Закрой вход везде, кроме этого устройства.') }}</p>
+    <form method="post" action="/settings/sessions" data-confirm="{{ _('Выйти из аккаунта на всех остальных устройствах?') }}"><button class="btn ghost">{{ _('Выйти на всех остальных устройствах') }}</button></form></div>
 
   <form class="panel" method="post" action="/settings/email">
     <h2>{{ _('Почта') }}</h2>
@@ -3154,6 +3792,10 @@ SETTINGS = r"""{% extends "base.html" %}{% from "cards.html" import av %}{% bloc
     <button class="btn">{{ _('Изменить почту') if acc.email else _('Привязать почту') }}</button>
     {% if acc.email %}<button class="btn ghost" name="action" value="unlink" formnovalidate>{{ _('Отвязать') }}</button>{% endif %}
   </form>
+
+  <div class="panel"><h2>{{ _('Мои данные') }}</h2>
+    <p class="muted">{{ _('Всё, что StreamHub хранит о тебе: аккаунт, канал, подписки, донаты, сообщения в чате, жалобы. Один файл JSON.') }}</p>
+    <a class="btn ghost" href="/privacy/export">{{ _('Скачать мои данные') }}</a></div>
 </div>{% endblock %}"""
 
 LIST = r"""{% extends "base.html" %}{% from "cards.html" import cards, cats, av %}
@@ -3173,11 +3815,12 @@ LIST = r"""{% extends "base.html" %}{% from "cards.html" import cards, cats, av 
 {% if not (cl or people or live or past) %}<div class="panel">{{ empty or _('Здесь пока ничего нет.') }}</div>{% endif %}{% endblock %}
 """
 
-CHANNEL = r"""{% extends "base.html" %}{% from "cards.html" import cards, av %}
+CHANNEL = r"""{% extends "base.html" %}{% from "cards.html" import cards, av, cover %}
 {% block title %}{{ st.nickname }} - StreamHub{% endblock %}
-{% block head %}<meta property="og:title" content="{{ _('{c} на StreamHub', c=st.nickname) }}"><meta property="og:description" content="{{ (st.bio or _('Канал на StreamHub'))[:140] }}">{% endblock %}
+{% block desc %}{{ (st.bio or _('{c} на StreamHub', c=st.nickname))[:160] }}{% endblock %}
+{% block head %}<meta property="og:type" content="profile"><meta property="og:site_name" content="StreamHub"><meta property="og:title" content="{{ _('{c} на StreamHub', c=st.nickname) }}"><meta property="og:description" content="{{ (st.bio or _('Канал на StreamHub'))[:140] }}">{% if st.avatar %}<meta property="og:image" content="{{ url_for('static', filename=st.avatar, _external=True) }}">{% endif %}<link rel="canonical" href="{{ url_for('channel', name=st.nickname, _external=True) }}">{% endblock %}
 {% block body %}
-<div class="banner" style="--h:{{ (st.id * 47) % 360 }}{% if st.banner %};background:url('/static/{{ st.banner }}') center/cover{% endif %}"></div>
+<div class="banner" style="--h:{{ (st.id * 47) % 360 }}{% if st.banner %};background:url('/static/{{ st.banner }}') center/cover,linear-gradient(120deg,hsl(var(--h),60%,35%),#0e0e10){% endif %}"></div>
 <div class="chead">{{ av(st.nickname, st.id, st.avatar, "xl") }}
   <div class="nm" style="flex:1"><h1 style="margin:0">{{ st.nickname }}{% if live %} <span class="badge" style="position:static;vertical-align:middle;margin-left:8px">{{ _('В эфире') }}</span>{% endif %}</h1><span class="muted"><span data-followers>{{ st.followers }}</span> {{ _('подписчиков') }}</span></div>
   {% if not me or me.sid != st.id %}<div class="acts" style="margin-top:52px"><form class="fol" method="post" action="/follow/{{ st.id }}"><button class="btn {{ 'ghost' if following else '' }}">&#9829; {{ _('Отписаться') if following else _('Подписаться') }}</button></form>
@@ -3186,11 +3829,11 @@ CHANNEL = r"""{% extends "base.html" %}{% from "cards.html" import cards, av %}
 <nav class="tabs"><a class="{{ 'on' if tab == 'home' }}" href="/u/{{ st.nickname|urlencode }}">{{ _('Главная') }}</a><a class="{{ 'on' if tab == 'videos' }}" href="/u/{{ st.nickname|urlencode }}/videos">{{ _('Видео') }}</a><a class="{{ 'on' if tab == 'about' }}" href="/u/{{ st.nickname|urlencode }}/about">{{ _('О канале') }}</a></nav>
 {% if tab == 'home' %}
   {% if live %}{% set h = live[0] %}<section class="hero">
-    <a class="thumb" href="/stream/{{ h.id }}" data-streamer="{{ h.streamer_id }}" style="--h:{{ (h.id * 47) % 360 }}{% if h.cover %};background:url('/static/{{ h.cover }}') center/cover{% endif %}"><span class="badge">{{ _('В эфире') }}</span><span class="vw">{{ h.viewers }} {{ _('зрителей') }}</span></a>
+    <a class="thumb" href="/stream/{{ h.id }}" data-streamer="{{ h.streamer_id }}" style="--h:{{ (h.id * 47) % 360 }}{{ cover(h.cover) }}" aria-label="{{ h.title }}"><span class="badge">{{ _('В эфире') }}</span><span class="vw">{{ h.viewers }} {{ _('зрителей') }}</span></a>
     <div class="hero-i"><h2>{{ h.title }}</h2><a class="tag" style="align-self:flex-start" href="/category/{{ h.cat_id }}">{{ _(h.category) }}</a>
       <span class="lv"><u></u>{{ h.viewers }} {{ _('зрителей смотрят сейчас') }}</span><div><a class="btn live" href="/stream/{{ h.id }}">{{ _('Смотреть') }}</a></div></div>
   </section>
-  {% else %}<div class="panel">{{ st.nickname }} {{ _('сейчас не в сети.') }}{% if past %} {{ _('Посмотри записи прошлых эфиров ниже.') }}{% endif %}</div>{% endif %}
+  {% else %}<div class="panel">{{ st.nickname }} {{ _('сейчас не в сети.') }}{% if past %} {{ _('Последний эфир:') }} {{ lt(past[0].ended_at, 'dt') }}. {{ _('Посмотри записи прошлых эфиров ниже.') }}{% endif %}</div>{% endif %}
   {% if past %}<h2>{{ _('Недавние трансляции') }}</h2>{{ cards(past, false) }}{% endif %}
   {% if st.bio %}<h2>{{ _('О канале') }}</h2><div class="panel about"><p>{{ st.bio }}</p></div>{% endif %}
 {% elif tab == 'videos' %}
@@ -3200,7 +3843,7 @@ CHANNEL = r"""{% extends "base.html" %}{% from "cards.html" import cards, av %}
     <div class="panel"><b>{{ st.followers }}</b><span class="muted">{{ _('подписчиков') }}</span></div>
     <div class="panel"><b>{{ st.total_views }}</b><span class="muted">{{ _('просмотров') }}</span></div>
     <div class="panel"><b>{{ st.streams_n }}</b><span class="muted">{{ _('эфиров') }}</span></div>
-    <div class="panel"><b style="font-size:18px">{{ st.first_stream|dt if st.first_stream else '-' }}</b><span class="muted">{{ _('первый эфир') }}</span></div>
+    <div class="panel"><b style="font-size:18px">{{ lt(st.first_stream, 'd') if st.first_stream else '-' }}</b><span class="muted">{{ _('первый эфир') }}</span></div>
   </div>
   <div class="cols"><div class="panel about"><h2>{{ _('Описание') }}</h2>
     {% if st.bio %}<p>{{ st.bio }}</p>{% else %}<p class="muted">{{ _('Стример пока ничего не рассказал о себе.') }}{% if me and me.sid == st.id %} <a href="/settings" style="color:var(--accent)">{{ _('Добавить описание') }}</a>{% endif %}</p>{% endif %}</div>
@@ -3215,7 +3858,7 @@ FOLLOWING = r"""{% extends "base.html" %}{% from "cards.html" import cards, av %
 {% block body %}<h1>{{ _('Подписки') }}</h1>
 {% if live %}<h2>{{ _('Сейчас в эфире') }}</h2>{{ cards(live, true) }}{% endif %}
 <h2>{{ _('Все каналы, на которые ты подписан') }}</h2>
-<div class="panel">{% for c in chans %}<a class="sch {{ 'on' if c.is_live }}" href="/u/{{ c.nickname }}">{{ av(c.nickname, c.id, c.avatar) }}<span><b>{{ c.nickname }}</b><small>{% if c.is_live %}{{ _('Сейчас в эфире') }}{% elif c.last_end %}{{ _('Был в эфире') }} {{ c.last_end|dt }}{% else %}{{ _('Ещё не стримил') }}{% endif %}</small></span></a>
+<div class="panel">{% for c in chans %}<a class="sch {{ 'on' if c.is_live }}" href="/u/{{ c.nickname }}">{{ av(c.nickname, c.id, c.avatar) }}<span><b>{{ c.nickname }}</b><small>{% if c.is_live %}{{ _('Сейчас в эфире') }}{% elif c.last_end %}{{ _('Был в эфире') }} {{ lt(c.last_end, 'd') }}{% else %}{{ _('Ещё не стримил') }}{% endif %}</small></span></a>
 {% else %}<p class="muted" style="margin:0">{{ _('Подписок пока нет. Открой любой канал и нажми «Подписаться», тогда мы сообщим, когда он начнёт эфир.') }}</p>{% endfor %}</div>{% endblock %}
 """
 
@@ -3347,7 +3990,7 @@ function line(it) {
       d.append(mt);
     }
   }
-  const tm = document.createElement('span'); tm.className = 'tm'; tm.textContent = it.t + ' '; d.append(tm);
+  const tm = document.createElement('span'); tm.className = 'tm'; tm.textContent = (it.ts ? fmtTs(it.ts, 't') : it.t) + ' '; d.append(tm);
   if (it.k === 'm') it.b.forEach(c => { const g = document.createElement('span'); g.className = 'bdg ' + c; g.title = BN[c]; g.textContent = BI[c]; d.append(g); });
   const n = document.createElement('b'); n.className = 'un'; n.textContent = it.u; n.style.color = colorOf(it.u); d.append(n);
   const body = document.createElement('span'); body.className = 'body';
@@ -3437,7 +4080,7 @@ function handle(d) {
   }
   if (!first && window.onDonation) d.dons.forEach(x => window.onDonation(x));
   renderPoll(d.poll);
-  if (LIVE && !d.live && !ended) { ended = true; sysLine(L('Эфир завершён.')); if (form) form.hidden = true; }
+  if (LIVE && !d.live && !ended) { ended = true; sysLine(L('Эфир завершён.')); if (form) form.hidden = true; if (window.onStreamEnd) window.onStreamEnd(); }
 }
 async function poll() {
   if (busy) return;

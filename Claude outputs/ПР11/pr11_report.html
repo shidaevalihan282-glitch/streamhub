@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<title>Шидаев_Алихан_18-12-2026</title>
+<style>
+@page { size: A4; margin: 14mm 14mm 16mm; }
+body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.5pt; color: #111; line-height: 1.38; margin: 0; }
+h1 { font-size: 17pt; margin: 0 0 2px; }
+.sub { color: #444; font-size: 9.5pt; margin-bottom: 10px; }
+h2 { font-size: 13pt; color: #1f3a68; margin: 14px 0 6px; border-bottom: 1px solid #d5dbe5; padding-bottom: 2px; }
+table.t { border-collapse: collapse; width: 100%; font-size: 9.5pt; }
+table.t th, table.t td { border: 1px solid #c8ced8; padding: 3px 7px; text-align: left; vertical-align: top; }
+table.t th { background: #eef1f6; }
+table.r { border-collapse: collapse; width: 100%; font: 8pt/1.3 Consolas, monospace; margin: 0; }
+table.r th, table.r td { border-bottom: 1px solid #3a3d42; padding: 2px 8px; text-align: left; vertical-align: top; color: #d6d6d6; }
+table.r th { color: #9aa0a6; font-weight: normal; }
+.code { background: #1e1f22; color: #d6d6d6; border-radius: 5px; font: 8.6pt/1.35 Consolas, monospace; margin: 6px 0; overflow: hidden; break-inside: avoid; }
+.code .hd { background: #2b2d30; color: #9aa0a6; font: 8pt Consolas, monospace; padding: 4px 10px; }
+.code pre { margin: 0; padding: 7px 10px; white-space: pre; }
+.code pre.r { font-size: 7.9pt; }
+.k { color: #6fa8ff; } .s { color: #8fd18f; } .c { color: #7f8790; } .h { background: #3a3320; } .e { color: #ff8f8f; } .ok { color: #8fd18f; }
+img { width: 100%; border: 1px solid #c8ced8; border-radius: 4px; }
+.cap { font-size: 8.8pt; color: #555; margin: 2px 0 8px; }
+.avoid { break-inside: avoid; }
+.why { break-inside: avoid; background: #f3f6fb; border-left: 3px solid #1f3a68; padding: 4px 9px; margin: 6px 0 4px; }
+p { margin: 5px 0; }
+code { font-family: Consolas, monospace; font-size: 9pt; }
+</style></head><body>
+
+<h1>ПМ01: Практическая работа №11. Реализация механизмов безопасности и целостности данных</h1>
+<div class="sub">Шидаев Алихан, группа ПО2506 · Проект StreamHub — стриминговая платформа (PostgreSQL, Flask), сайт streamonetaphub.com</div>
+
+<h2>1. Что изменилось в проекте</h2>
+<table class="t">
+<tr><th>Изменение после отчёта №10</th><th style="width:70px">Статус</th></tr>
+<tr><td>Новые ограничения: <b>CHECK</b> на формат ника, время эфира, счётчики, режимы чата и максимальную сумму доната; <b>UNIQUE</b> на варианты ответа в опросе; <b>NOT NULL</b> на время доната, время подписки и счётчики эфира. Сайт добавляет их сам при запуске (<code>add_constraints()</code> в app.py).</td><td>готово</td></tr>
+<tr><td>Внешний ключ эфира на категорию: <code>ON DELETE RESTRICT</code>, категорию с эфирами удалить нельзя. Остальные связи: CASCADE (эфир уносит свои донаты и чат) и SET NULL (отзыв остаётся без автора).</td><td>готово</td></tr>
+<tr><td>Роль приложения <b>streamhub_app</b> (LOGIN): сайт подключается к базе ею, а не владельцем таблиц. Только нужные права: донаты нельзя менять и удалять, аккаунты и эфиры нельзя удалять, таблицы создавать и удалять нельзя. Миграции при запуске выполняет владелец таблиц.</td><td>готово</td></tr>
+<tr><td>Если ограничение не пустило данные, сайт показывает понятное сообщение на русском, английском или казахском, а не ошибку базы. Текст ошибок СУБД (имена таблиц, права) пишется только в журнал сервера.</td><td>готово</td></tr>
+</table>
+<p>Все запросы выполнены в базе <b>streaming_platform</b> на сервере streamonetaphub.com: <code>pr11_constraints.sql</code> от владельца таблиц, <code>pr11_role.sql</code> от администратора СУБД postgres. Неверные INSERT и UPDATE падают с ошибкой и ничего не меняют; проверки, которые что-то меняют, сделаны в транзакциях и отменены через ROLLBACK.</p>
+
+<div class="avoid"><h2>2. Пункт 1. Ограничения не пускают неверные данные</h2>
+<div class="code"><div class="hd">pr11_constraints.sql · 1а · ALTER TABLE … ADD CONSTRAINT (CHECK, UNIQUE) и SET NOT NULL</div><pre><span class="c">-- ник: 3–25 символов, буквы, цифры, точка, дефис, _ (ник стоит в адресе канала /u/&lt;ник&gt;)</span>
+<span class="k">ALTER TABLE</span> viewers <span class="h"><span class="k">ADD CONSTRAINT</span> viewers_username_format</span>
+    <span class="k">CHECK</span> (username ~ <span class="s">'^[A-Za-z0-9_.А-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі-]{3,25}$'</span>);
+<span class="k">ALTER TABLE</span> streamers <span class="k">ADD CONSTRAINT</span> streamers_nickname_format
+    <span class="k">CHECK</span> (nickname ~ <span class="s">'^[A-Za-z0-9_.А-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі-]{3,25}$'</span>);
+<span class="c">-- эфир не заканчивается раньше начала, счётчики не бывают отрицательными</span>
+<span class="k">ALTER TABLE</span> streams <span class="k">ADD CONSTRAINT</span> streams_time_order
+    <span class="k">CHECK</span> (ended_at <span class="k">IS NULL OR</span> ended_at &gt;= started_at);
+<span class="k">ALTER TABLE</span> streams <span class="k">ADD CONSTRAINT</span> streams_counters <span class="k">CHECK</span> (peak_viewers &gt;= 0 <span class="k">AND</span> views &gt;= 0);
+<span class="c">-- медленный режим 0–120 сек, «только подписчики» 0–129600 мин (90 дней)</span>
+<span class="k">ALTER TABLE</span> streamers <span class="k">ADD CONSTRAINT</span> streamers_chat_modes <span class="k">CHECK</span> (slow_mode <span class="k">BETWEEN</span> 0 <span class="k">AND</span> 120 <span class="k">AND</span>
+    (followers_only <span class="k">IS NULL OR</span> followers_only <span class="k">BETWEEN</span> 0 <span class="k">AND</span> 129600));
+<span class="c">-- донат больше нуля (было с начала проекта) и не больше 1 000 000</span>
+<span class="k">ALTER TABLE</span> donations <span class="k">ADD CONSTRAINT</span> donations_amount_max <span class="k">CHECK</span> (amount &lt;= 1000000);
+<span class="c">-- в одном опросе варианты ответа не повторяются</span>
+<span class="k">ALTER TABLE</span> poll_options <span class="h"><span class="k">ADD CONSTRAINT</span> poll_options_text_uq <span class="k">UNIQUE</span> (poll_id, text)</span>;
+<span class="c">-- пустого времени и счётчиков быть не может</span>
+<span class="k">ALTER TABLE</span> donations <span class="k">ALTER COLUMN</span> created_at   <span class="h"><span class="k">SET NOT NULL</span></span>;
+<span class="k">ALTER TABLE</span> follows   <span class="k">ALTER COLUMN</span> followed_at  <span class="k">SET NOT NULL</span>;
+<span class="k">ALTER TABLE</span> streams   <span class="k">ALTER COLUMN</span> peak_viewers <span class="k">SET NOT NULL</span>, <span class="k">ALTER COLUMN</span> views <span class="k">SET NOT NULL</span>;</pre></div></div>
+<div class="code"><div class="hd">1б · ограничения проекта в базе (pg_constraint) · РЕЗУЛЬТАТ · 10 rows</div>
+<table class="r">
+<tr><th>table</th><th>name</th><th>type</th><th>definition</th></tr>
+<tr><td>donations</td><td>donations_amount_check</td><td>CHECK</td><td>CHECK ((amount &gt; (0)::numeric))</td></tr>
+<tr><td>donations</td><td>donations_amount_max</td><td>CHECK</td><td>CHECK ((amount &lt;= (1000000)::numeric))</td></tr>
+<tr><td>streamers</td><td>streamers_chat_modes</td><td>CHECK</td><td>CHECK ((((slow_mode &gt;= 0) AND (slow_mode &lt;= 120)) AND ((followers_only IS NULL) OR ((followers_only &gt;= 0) AND (followers_only &lt;= 129600)))))</td></tr>
+<tr><td>streamers</td><td>streamers_nickname_format</td><td>CHECK</td><td>CHECK (((nickname)::text ~ '^[A-Za-z0-9_.А-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі-]{3,25}$'::text))</td></tr>
+<tr><td>streamers</td><td>streamers_nickname_key</td><td>UNIQUE</td><td>UNIQUE (nickname)</td></tr>
+<tr><td>streams</td><td>streams_counters</td><td>CHECK</td><td>CHECK (((peak_viewers &gt;= 0) AND (views &gt;= 0)))</td></tr>
+<tr><td>streams</td><td>streams_time_order</td><td>CHECK</td><td>CHECK (((ended_at IS NULL) OR (ended_at &gt;= started_at)))</td></tr>
+<tr><td>viewers</td><td>viewers_username_format</td><td>CHECK</td><td>CHECK (((username)::text ~ '^[A-Za-z0-9_.А-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі-]{3,25}$'::text))</td></tr>
+<tr><td>viewers</td><td>viewers_username_key</td><td>UNIQUE</td><td>UNIQUE (username)</td></tr>
+<tr><td>poll_options</td><td>poll_options_text_uq</td><td>UNIQUE</td><td>UNIQUE (poll_id, text)</td></tr>
+</table></div>
+<div class="code"><div class="hd">1в · INSERT и UPDATE с неверными данными · РЕЗУЛЬТАТ: каждая команда падает, в таблицы ничего не попадает</div><pre class="r"><span class="k">INSERT INTO</span> viewers (username, password_hash) <span class="k">VALUES</span> (<span class="s">'ali khan'</span>, <span class="s">'x'</span>);
+<span class="e">ERROR:  new row for relation "viewers" violates check constraint "viewers_username_format"</span>
+<span class="k">INSERT INTO</span> viewers (username, password_hash) <span class="k">VALUES</span> (<span class="s">'alikhan'</span>, <span class="s">'x'</span>);
+<span class="e">ERROR:  duplicate key value violates unique constraint "viewers_username_key"</span>
+<span class="e">DETAIL:  Key (username)=(alikhan) already exists.</span>
+<span class="k">INSERT INTO</span> donations (stream_id, viewer_id, amount) <span class="k">VALUES</span> (2, 2, 5000000);
+<span class="e">ERROR:  new row for relation "donations" violates check constraint "donations_amount_max"</span>
+<span class="k">INSERT INTO</span> donations (stream_id, viewer_id, amount) <span class="k">VALUES</span> (2, 2, -100);
+<span class="e">ERROR:  new row for relation "donations" violates check constraint "donations_amount_check"</span>
+<span class="k">INSERT INTO</span> donations (stream_id, viewer_id, amount, created_at) <span class="k">VALUES</span> (2, 2, 100, <span class="k">NULL</span>);
+<span class="e">ERROR:  null value in column "created_at" of relation "donations" violates not-null constraint</span>
+<span class="k">UPDATE</span> streams <span class="k">SET</span> ended_at = started_at - <span class="k">INTERVAL</span> <span class="s">'1 hour'</span> <span class="k">WHERE</span> id = 2;
+<span class="e">ERROR:  new row for relation "streams" violates check constraint "streams_time_order"</span>
+<span class="k">UPDATE</span> streamers <span class="k">SET</span> slow_mode = 999 <span class="k">WHERE</span> nickname = <span class="s">'alikhan'</span>;
+<span class="e">ERROR:  new row for relation "streamers" violates check constraint "streamers_chat_modes"</span>
+<span class="c">-- опрос с двумя вариантами «Да» (в транзакции, потом ROLLBACK)</span>
+<span class="k">INSERT INTO</span> poll_options (poll_id, text)
+<span class="k">VALUES</span> (currval(<span class="s">'polls_id_seq'</span>), <span class="s">'Да'</span>), (currval(<span class="s">'polls_id_seq'</span>), <span class="s">'Да'</span>);
+<span class="e">ERROR:  duplicate key value violates unique constraint "poll_options_text_uq"</span>
+<span class="e">DETAIL:  Key (poll_id, text)=(1, Да) already exists.</span></pre></div>
+<p class="why"><b>Что сделано и зачем:</b> правила данных проекта теперь проверяет сама база, а не только код сайта: ник с пробелами или знаками вроде &lt;b&gt;, донат больше миллиона, эфир, который закончился раньше начала, или опрос с одинаковыми вариантами не попадут в таблицы, даже если в коде сайта пропущена проверка. Раньше опрос с повтором и ник с пробелами сайт сохранял.</p>
+
+<div class="avoid"><h2>3. Пункт 2. Связь не даёт сослаться на несуществующую строку и удалить нужную</h2>
+<div class="code"><div class="hd">pr11_constraints.sql · 2а · FOREIGN KEY … ON DELETE RESTRICT (в app.py — FK_CATEGORY)</div><pre><span class="k">ALTER TABLE</span> streams
+    <span class="k">DROP CONSTRAINT IF EXISTS</span> streams_category_id_fkey,
+    <span class="k">ADD CONSTRAINT</span> streams_category_id_fkey <span class="h"><span class="k">FOREIGN KEY</span> (category_id)</span>
+        <span class="h"><span class="k">REFERENCES</span> categories(id) <span class="k">ON DELETE RESTRICT</span></span>;</pre></div>
+<div class="code"><div class="hd">2б · внешние ключи эфира, доната и отзыва · РЕЗУЛЬТАТ · 5 rows</div>
+<table class="r">
+<tr><th>table</th><th>name</th><th>on_delete</th><th>definition</th></tr>
+<tr><td>donations</td><td>donations_stream_id_fkey</td><td>CASCADE</td><td>FOREIGN KEY (stream_id) REFERENCES streams(id) ON DELETE CASCADE</td></tr>
+<tr><td>donations</td><td>donations_viewer_id_fkey</td><td>CASCADE</td><td>FOREIGN KEY (viewer_id) REFERENCES viewers(id) ON DELETE CASCADE</td></tr>
+<tr><td>streams</td><td>streams_category_id_fkey</td><td><span class="ok">RESTRICT</span></td><td>FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE RESTRICT</td></tr>
+<tr><td>streams</td><td>streams_streamer_id_fkey</td><td>CASCADE</td><td>FOREIGN KEY (streamer_id) REFERENCES streamers(id) ON DELETE CASCADE</td></tr>
+<tr><td>feedback</td><td>feedback_viewer_id_fkey</td><td>SET NULL</td><td>FOREIGN KEY (viewer_id) REFERENCES viewers(id) ON DELETE SET NULL</td></tr>
+</table></div></div>
+<div class="code"><div class="hd">2в · ссылка на несуществующую строку · 2г · удаление строки, на которую ссылаются</div><pre class="r"><span class="k">INSERT INTO</span> donations (stream_id, viewer_id, amount) <span class="k">VALUES</span> (999999, 2, 100);
+<span class="e">ERROR:  insert or update on table "donations" violates foreign key constraint "donations_stream_id_fkey"</span>
+<span class="e">DETAIL:  Key (stream_id)=(999999) is not present in table "streams".</span>
+<span class="k">INSERT INTO</span> streams (streamer_id, category_id, title, started_at)
+<span class="k">VALUES</span> (2, 999999, <span class="s">'ПР11: эфир без категории'</span>, NOW());
+<span class="e">ERROR:  insert or update on table "streams" violates foreign key constraint "streams_category_id_fkey"</span>
+<span class="e">DETAIL:  Key (category_id)=(999999) is not present in table "categories".</span>
+
+<span class="k">SELECT</span> c.id, c.name, <span class="k">COUNT</span>(s.id) <span class="k">AS</span> streams <span class="k">FROM</span> categories c <span class="k">JOIN</span> streams s <span class="k">ON</span> s.category_id = c.id
+<span class="k">WHERE</span> c.name = <span class="s">'CS2'</span> <span class="k">GROUP BY</span> c.id, c.name;
+ id | name | streams
+----+------+---------
+  2 | CS2  |       7
+<span class="k">DELETE FROM</span> categories <span class="k">WHERE</span> name = <span class="s">'CS2'</span>;
+<span class="e">ERROR:  update or delete on table "categories" violates RESTRICT setting of foreign key constraint</span>
+<span class="e">        "streams_category_id_fkey" on table "streams"</span>
+<span class="e">DETAIL:  Key (id)=(2) is referenced from table "streams".</span></pre></div>
+<div class="code"><div class="hd">2д · для сравнения ON DELETE CASCADE: удаление эфира уносит его донаты и чат (в транзакции, ROLLBACK)</div><pre class="r"><span class="k">BEGIN</span>;
+<span class="k">SELECT</span> (<span class="k">SELECT COUNT</span>(*) <span class="k">FROM</span> donations <span class="k">WHERE</span> stream_id = 2) <span class="k">AS</span> donations,
+       (<span class="k">SELECT COUNT</span>(*) <span class="k">FROM</span> chat_messages <span class="k">WHERE</span> stream_id = 2) <span class="k">AS</span> chat;     <span class="c">-- до:    1 | 1</span>
+<span class="k">DELETE FROM</span> streams <span class="k">WHERE</span> id = 2;                                                <span class="c">-- DELETE 1</span>
+<span class="k">SELECT</span> ... ;                                                                       <span class="c">-- после: 0 | 0</span>
+<span class="k">ROLLBACK</span>;</pre></div>
+<p class="why"><b>Что сделано и зачем:</b> внешние ключи не дают донату или эфиру сослаться на эфир или категорию, которых нет. Категорию CS2 с семью эфирами удалить нельзя (RESTRICT), иначе эфиры остались бы без категории, а удаление эфира, наоборот, само убирает его донаты и сообщения чата (CASCADE), чтобы в базе не оставалось «висящих» строк.</p>
+
+<div class="avoid"><h2>4. Пункт 3. Роль приложения с правами только на нужные таблицы</h2>
+<div class="code"><div class="hd">pr11_role.sql · 3а–3б · CREATE ROLE … LOGIN, REVOKE и GRANT (от postgres; права выдаёт и setup() из app.py, APP_GRANTS)</div><pre><span class="c">-- пароль скрыт: он хранится только в /etc/streamhub.env на сервере</span>
+<span class="h"><span class="k">CREATE ROLE</span> streamhub_app <span class="k">LOGIN PASSWORD</span> <span class="s">'********'</span></span>;
+<span class="k">GRANT CONNECT ON DATABASE</span> streaming_platform <span class="k">TO</span> streamhub_app;
+
+<span class="c">-- сначала забираем всё, потом выдаём только нужное (лишних прав от прошлых версий не остаётся)</span>
+<span class="h"><span class="k">REVOKE ALL ON ALL TABLES</span>    <span class="k">IN SCHEMA</span> public <span class="k">FROM</span> streamhub_app</span>;
+<span class="k">REVOKE ALL ON ALL SEQUENCES</span> <span class="k">IN SCHEMA</span> public <span class="k">FROM</span> streamhub_app;
+<span class="k">REVOKE ALL ON FUNCTION</span> chat_make_parts(), refresh_category_stats() <span class="k">FROM PUBLIC</span>;
+<span class="k">GRANT USAGE ON SCHEMA</span> public <span class="k">TO</span> streamhub_app;
+<span class="h"><span class="k">GRANT</span> SELECT, INSERT, UPDATE</span>         <span class="k">ON</span> viewers, streamers, streams, chat_messages,
+                                       polls, reports, ban_appeals <span class="k">TO</span> streamhub_app;
+<span class="k">GRANT</span> SELECT, INSERT, UPDATE, DELETE <span class="k">ON</span> watchers, chat_bans, notifications <span class="k">TO</span> streamhub_app;
+<span class="k">GRANT</span> SELECT, INSERT, DELETE         <span class="k">ON</span> follows, moderators <span class="k">TO</span> streamhub_app;
+<span class="k">GRANT</span> SELECT, INSERT                 <span class="k">ON</span> donations, poll_options, poll_votes, feedback
+                                       <span class="k">TO</span> streamhub_app;
+<span class="k">GRANT</span> SELECT                         <span class="k">ON</span> categories, v_donation_feed, mv_category_stats
+                                       <span class="k">TO</span> streamhub_app;
+<span class="k">GRANT</span> SELECT, UPDATE                 <span class="k">ON</span> v_channel_settings <span class="k">TO</span> streamhub_app;
+<span class="k">GRANT USAGE ON ALL SEQUENCES IN SCHEMA</span> public <span class="k">TO</span> streamhub_app;
+<span class="k">GRANT EXECUTE ON FUNCTION</span> chat_make_parts(), refresh_category_stats() <span class="k">TO</span> streamhub_app;</pre></div></div>
+<div class="code"><div class="hd">3в · права роли по таблицам (information_schema.role_table_grants) · 3г · кто сейчас подключён к базе сайта</div><pre class="r">     table_name     |           privileges                       usename    | client_addr | connections
+--------------------+--------------------------------      ---------------+-------------+-------------
+ follows            | DELETE, INSERT, SELECT                 postgres      |             |           1
+ moderators         | DELETE, INSERT, SELECT                 <span class="h">streamhub_app | 127.0.0.1   |           2</span>
+ chat_bans          | DELETE, INSERT, SELECT, UPDATE        (2 rows)
+ notifications      | DELETE, INSERT, SELECT, UPDATE
+ watchers           | DELETE, INSERT, SELECT, UPDATE        <span class="c">сайт (gunicorn) держит два соединения</span>
+ <span class="h">donations          | INSERT, SELECT</span>                        <span class="c">под ролью streamhub_app, а не под</span>
+ feedback           | INSERT, SELECT                        <span class="c">владельцем таблиц</span>
+ poll_options       | INSERT, SELECT
+ poll_votes         | INSERT, SELECT
+ ban_appeals        | INSERT, SELECT, UPDATE
+ chat_messages      | INSERT, SELECT, UPDATE
+ polls              | INSERT, SELECT, UPDATE
+ reports            | INSERT, SELECT, UPDATE
+ streamers          | INSERT, SELECT, UPDATE
+ streams            | INSERT, SELECT, UPDATE
+ viewers            | INSERT, SELECT, UPDATE
+ categories         | SELECT
+ v_donation_feed    | SELECT
+ v_channel_settings | SELECT, UPDATE
+(19 rows)</pre></div>
+<div class="code"><div class="hd">3д · запросы под ролью приложения: разрешённые работают, запрещённые дают ошибку</div><pre class="r"><span class="k">SET ROLE</span> streamhub_app;
+<span class="k">SELECT</span> created_at::timestamp(0) <span class="k">AS</span> created_at, donor, amount, stream_title
+<span class="k">FROM</span> v_donation_feed <span class="k">ORDER BY</span> created_at <span class="k">DESC LIMIT</span> 3;
+     created_at      |  donor  |  amount   | stream_title
+---------------------+---------+-----------+--------------
+ 2026-12-04 18:37:38 | alikhan | 100000.00 | Рол
+ 2026-12-02 01:18:15 | некита  | 100000.00 | strim
+<span class="k">BEGIN</span>;
+<span class="k">INSERT INTO</span> feedback (viewer_id, rating, text) <span class="k">VALUES</span> (2, 5, <span class="s">'ПР11: проверка роли'</span>)
+<span class="k">RETURNING</span> id, rating, text;
+ id | rating |        text
+----+--------+---------------------
+  1 |      5 | ПР11: проверка роли
+<span class="k">ROLLBACK</span>;
+
+<span class="k">UPDATE</span> donations <span class="k">SET</span> amount = 1 <span class="k">WHERE</span> id = 1;         <span class="e">ERROR:  permission denied for table donations</span>
+<span class="k">DELETE FROM</span> viewers <span class="k">WHERE</span> username = <span class="s">'alikhan'</span>;     <span class="e">ERROR:  permission denied for table viewers</span>
+<span class="k">DROP TABLE</span> donations;                                <span class="e">ERROR:  must be owner of table donations</span>
+<span class="k">CREATE TABLE</span> hack (id <span class="k">INT</span>);                         <span class="e">ERROR:  permission denied for schema public</span>
+<span class="k">RESET ROLE</span>;</pre></div>
+<p class="why"><b>Что сделано и зачем:</b> сайт больше не работает с правами владельца базы. Если в коде сайта найдут уязвимость (например, SQL-инъекцию), через неё нельзя будет изменить или удалить донаты, удалить аккаунты или таблицы. Создавать части чата и пересчитывать статистику роль может только через две функции SECURITY DEFINER, которые выполняются от имени владельца и делают ровно одно действие.</p>
+
+<h2>5. Ограничение в работе: бэкенд и интерфейс</h2>
+<p>Бэкенд — Flask (app.py) с драйвером psycopg2. Параметры подключения берутся из переменных окружения: на сервере в файле /etc/streamhub.env сайт получает роль <b>streamhub_app</b>, а владелец таблиц (<code>DB_ADMIN_USER</code>) используется только для миграций при запуске. В форме регистрации у сайта нет своей проверки символов ника: ник с пробелом доходит до базы, и его не пускает ограничение <b>viewers_username_format</b>. Сайт ловит ошибку <code>IntegrityError</code>, по имени ограничения находит понятный текст и показывает его над формой. Аккаунт не создаётся: зритель и стример добавляются одним запросом, поэтому ошибка отменяет обе вставки.</p>
+<div class="code"><div class="hd">app.py · подключение к PostgreSQL (пароли скрыты)</div><pre>DB = <span class="k">dict</span>(host=os.environ.get(<span class="s">"DB_HOST"</span>, <span class="s">"localhost"</span>), port=<span class="k">int</span>(os.environ.get(<span class="s">"DB_PORT"</span>, 5432)),
+          dbname=os.environ.get(<span class="s">"DB_NAME"</span>, <span class="s">"streaming_platform"</span>),
+          user=os.environ.get(<span class="s">"DB_USER"</span>, <span class="s">"postgres"</span>),          <span class="c"># на сервере: streamhub_app</span>
+          password=os.environ.get(<span class="s">"DB_PASSWORD"</span>, <span class="s">""</span>))         <span class="c"># ********, только из окружения</span>
+
+<span class="k">def</span> setup():                    <span class="c"># таблицы, ограничения и права — от владельца таблиц</span>
+    <span class="k">if</span> os.environ.get(<span class="s">"DB_ADMIN_USER"</span>):
+        DB = <span class="k">dict</span>(DB, user=os.environ[<span class="s">"DB_ADMIN_USER"</span>],
+                  password=os.environ.get(<span class="s">"DB_ADMIN_PASSWORD"</span>, <span class="s">""</span>))   <span class="c"># ********</span>
+    ...</pre></div>
+<div class="code"><div class="hd">app.py · регистрация и обработка ошибки ограничения (фрагмент)</div><pre><span class="k">@app.route</span>(<span class="s">"/register"</span>, methods=[<span class="s">"GET"</span>, <span class="s">"POST"</span>])
+<span class="k">def</span> register():
+    ...
+    <span class="c"># один запрос: аккаунт сразу и зритель, и стример (всё или ничего)</span>
+    r = q(<span class="s">"""WITH v AS (INSERT INTO viewers (username, password_hash)
+                        VALUES (%s, %s) RETURNING id),
+                  s AS (INSERT INTO streamers (nickname, password_hash)
+                        VALUES (%s, %s) RETURNING id)
+             SELECT v.id AS vid, s.id AS sid FROM v, s"""</span>,
+          (name, h, name, h), one=<span class="k">True</span>)
+
+<span class="c"># ПР11: ограничение базы не пустило неверные данные — понятный текст по имени ограничения</span>
+DB_RULES = {
+    <span class="h"><span class="s">"viewers_username_format"</span>:   NICK_RULE</span>,   <span class="c"># "Ник: от 3 до 25 символов — буквы, цифры, ..."</span>
+    <span class="s">"viewers_username_key"</span>:      <span class="s">"Такой ник уже занят, выбери другой"</span>,
+    <span class="s">"poll_options_text_uq"</span>:      <span class="s">"Варианты ответа в опросе не должны повторяться"</span>,
+    <span class="s">"donations_amount_max"</span>:      <span class="s">"Сумма должна быть больше нуля и не больше 1 000 000"</span>,
+    ...
+}
+
+<span class="k">@app.errorhandler</span>(psycopg2.IntegrityError)
+<span class="k">def</span> integrity_error(e):
+    rule = <span class="h">e.diag.constraint_name</span>                 <span class="c"># имя ограничения, которое сработало</span>
+    <span class="c"># подробности — только в журнал сервера</span>
+    print(<span class="s">"DB RULE:"</span>, rule, <span class="s">"|"</span>, str(e).splitlines()[0], file=sys.stderr)
+    flash(T(DB_RULES.get(rule, <span class="s">"Данные не сохранены: они не прошли проверку базы"</span>)), <span class="s">"err"</span>)
+    <span class="k">return</span> redirect(request.referrer <span class="k">or</span> url_for(<span class="s">"home"</span>))</pre>
+<div class="hd">журнал сервера при попытке регистрации с ником «ali khan!»</div><pre class="r">DB RULE: viewers_username_format | new row for relation "viewers"
+         violates check constraint "viewers_username_format"</pre></div>
+<div class="avoid"><img src="img/ui_register.jpg" style="width:66%"><div class="cap">Регистрация с ником «ali khan!» (пробел и восклицательный знак). База не пустила строку, сайт показал над формой: «Ник: от 3 до 25 символов — буквы, цифры, точка, дефис или _, без пробелов». Аккаунт не создан. Снимок сделан на копии сайта на своём компьютере (тот же app.py, сайт работает от роли streamhub_app), чтобы не вводить пароль на настоящем сайте; на streamonetaphub.com сообщение такое же.</div></div>
+
+<div class="avoid"><h2>6. Итог</h2>
+<p>Правила данных проекта теперь проверяет база: ограничения CHECK, UNIQUE и NOT NULL, внешние ключи с RESTRICT и CASCADE. Сайт работает от роли streamhub_app, у которой есть только нужные ему права, а ошибки ограничений пользователь видит понятным текстом на своём языке. <b>Следующий шаг:</b> включить для ролей шифрованное подключение к базе и раз в сутки делать резервную копию базы от отдельной роли только для чтения.</p></div>
+</body></html>

@@ -287,8 +287,11 @@ BEGIN
 END $$"""
 
 # Части на текущий и следующий месяц. Сайт создаёт их заранее, чтобы INSERT всегда нашёл свою часть.
-CHAT_NEXT_PARTS = """
-DO $$
+# ПР11: это функция SECURITY DEFINER: она выполняется с правами владельца таблиц, поэтому роль
+# приложения может создать часть, не имея права CREATE TABLE.
+CHAT_PARTS_FN = """
+CREATE OR REPLACE FUNCTION chat_make_parts() RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE m date := date_trunc('month', LOCALTIMESTAMP)::date;
 BEGIN
     FOR i IN 1..2 LOOP
@@ -310,10 +313,80 @@ def ensure_chat_parts():
     if _chat_parts_month == month:
         return
     try:
-        q(CHAT_NEXT_PARTS)
+        q("SELECT chat_make_parts()")
         _chat_parts_month = month
     except psycopg2.Error as e:  # два процесса создали одну часть одновременно: следующий вызов проверит снова
         print("CHAT PARTITIONS WARNING:", str(e).splitlines()[0], file=sys.stderr)
+
+
+# ---------- ПР11: целостность и безопасность ----------
+# Ник: 3–25 символов, буквы (латиница, кириллица, казахские), цифры, точка, дефис, подчёркивание.
+# Без пробелов и спецсимволов: ник стоит в адресе канала /u/<ник>.
+NICK_RE = "^[A-Za-z0-9_.А-Яа-яЁёӘәҒғҚқҢңӨөҰұҮүҺһІі-]{3,25}$"
+NICK_RULE = "Ник: от 3 до 25 символов — буквы, цифры, точка, дефис или _, без пробелов"
+# ограничения: (таблица, имя, условие). ALTER TABLE … ADD CONSTRAINT выполняется, если такого ещё нет
+CONSTRAINTS = (
+    ("viewers",      "viewers_username_format",   f"CHECK (username ~ '{NICK_RE}')"),
+    ("streamers",    "streamers_nickname_format", f"CHECK (nickname ~ '{NICK_RE}')"),
+    ("streams",      "streams_time_order",        "CHECK (ended_at IS NULL OR ended_at >= started_at)"),
+    ("streams",      "streams_counters",          "CHECK (peak_viewers >= 0 AND views >= 0)"),
+    ("streamers",    "streamers_chat_modes",      "CHECK (slow_mode BETWEEN 0 AND 120 AND "
+                                                  "(followers_only IS NULL OR followers_only BETWEEN 0 AND 129600))"),
+    ("donations",    "donations_amount_max",      "CHECK (amount <= 1000000)"),
+    ("poll_options", "poll_options_text_uq",      "UNIQUE (poll_id, text)"),
+)
+# столбцы, где пустого значения быть не может
+NOT_NULL = (("donations", "created_at"), ("follows", "followed_at"), ("streams", "peak_viewers"), ("streams", "views"))
+# эфир нельзя оставить без категории: категорию с эфирами удалить нельзя (RESTRICT)
+FK_CATEGORY = """ALTER TABLE streams
+    DROP CONSTRAINT IF EXISTS streams_category_id_fkey,
+    ADD CONSTRAINT streams_category_id_fkey FOREIGN KEY (category_id)
+        REFERENCES categories(id) ON DELETE RESTRICT"""
+# пересчёт статистики категорий: REFRESH может только владелец, поэтому тоже функция SECURITY DEFINER
+REFRESH_FN = """
+CREATE OR REPLACE FUNCTION refresh_category_stats() RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+    REFRESH MATERIALIZED VIEW CONCURRENTLY mv_category_stats
+$$"""
+# Роль приложения: сайт подключается ею, а не владельцем таблиц. Только нужные права на нужные
+# таблицы: донаты нельзя менять и удалять, аккаунты и эфиры нельзя удалять, DDL запрещён.
+APP_ROLE = os.environ.get("DB_APP_ROLE", "streamhub_app")
+APP_GRANTS = """
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {r};
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {r};
+REVOKE ALL ON FUNCTION chat_make_parts(), refresh_category_stats() FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO {r};
+GRANT SELECT, INSERT, UPDATE         ON viewers, streamers, streams, chat_messages, polls, reports, ban_appeals TO {r};
+GRANT SELECT, INSERT, UPDATE, DELETE ON watchers, chat_bans, notifications TO {r};
+GRANT SELECT, INSERT, DELETE         ON follows, moderators TO {r};
+GRANT SELECT, INSERT                 ON donations, poll_options, poll_votes, feedback TO {r};
+GRANT SELECT                         ON categories, v_donation_feed, mv_category_stats TO {r};
+GRANT SELECT, UPDATE                 ON v_channel_settings TO {r};
+GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {r};
+GRANT EXECUTE ON FUNCTION chat_make_parts(), refresh_category_stats() TO {r}"""
+
+
+def add_constraints():
+    """ПР11: ограничения целостности. Каждое добавляется один раз; если старые данные его нарушают,
+    сайт всё равно запускается, а в журнале остаётся предупреждение."""
+    have = {r["conname"] for r in q("SELECT conname FROM pg_constraint WHERE connamespace = 'public'::regnamespace")}
+    for table, name, rule in CONSTRAINTS:
+        if name not in have:
+            migrate(f"ALTER TABLE {table} ADD CONSTRAINT {name} {rule}")
+    for table, col in NOT_NULL:
+        migrate(f"ALTER TABLE {table} ALTER COLUMN {col} SET NOT NULL")
+    fk = q("""SELECT confdeltype FROM pg_constraint
+              WHERE conrelid = 'streams'::regclass AND conname = 'streams_category_id_fkey'""", one=True)
+    if not fk or fk["confdeltype"] != "r":
+        migrate(FK_CATEGORY)
+
+
+def grant_app_role():
+    """ПР11: права роли приложения. Саму роль (CREATE ROLE … LOGIN) создаёт администратор СУБД."""
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", APP_ROLE):
+        return
+    if q("SELECT 1 FROM pg_roles WHERE rolname = %s", (APP_ROLE,), one=True):
+        migrate(APP_GRANTS.format(r=APP_ROLE))  # одна транзакция: прав нет ни на миг меньше нужного
 
 
 def migrate(sql):
@@ -325,6 +398,22 @@ def migrate(sql):
 
 
 def setup():
+    """Таблицы, миграции и права. ПР11: всё это делает владелец таблиц (DB_ADMIN_USER из окружения),
+    а сайт после запуска работает от роли приложения (DB_USER) с урезанными правами."""
+    global DB
+    app_db = DB
+    if os.environ.get("DB_ADMIN_USER"):
+        DB = dict(DB, user=os.environ["DB_ADMIN_USER"], password=os.environ.get("DB_ADMIN_PASSWORD", ""))
+        _reset_pool()
+    try:
+        _setup()
+    finally:
+        if DB is not app_db:
+            DB = app_db
+            _reset_pool()
+
+
+def _setup():
     q("CREATE TABLE IF NOT EXISTS viewers (id SERIAL PRIMARY KEY, username VARCHAR(50) UNIQUE NOT NULL)")
     q("CREATE TABLE IF NOT EXISTS streamers (id SERIAL PRIMARY KEY, nickname VARCHAR(50) UNIQUE NOT NULL, country VARCHAR(50))")
     q("CREATE TABLE IF NOT EXISTS categories (id SERIAL PRIMARY KEY, name VARCHAR(50) UNIQUE NOT NULL)")
@@ -477,7 +566,11 @@ def setup():
     migrate("CREATE UNIQUE INDEX IF NOT EXISTS mv_category_stats_id ON mv_category_stats (category_id)")
     # ПР10: чат разделён на части по месяцам
     migrate(CHAT_PARTITIONED)
+    migrate(CHAT_PARTS_FN)
     ensure_chat_parts()
+    # ПР11: ограничения целостности, функция пересчёта статистики, права роли приложения
+    add_constraints()
+    migrate(REFRESH_FN)
     q("""INSERT INTO categories (name) VALUES
             ('Just Chatting'), ('CS2'), ('Minecraft'), ('Dota 2'),
             ('Музыка'), ('Программирование'), ('Valorant'), ('Fortnite'), ('GTA V'),
@@ -491,6 +584,7 @@ def setup():
             continue
         ok = os.path.exists(os.path.join(app.root_path, "static", "categories", fn))
         q("UPDATE categories SET cover = %s WHERE name = %s", ("categories/" + fn if ok else None, cname))
+    grant_app_role()  # в конце: права выдаются уже на все таблицы и представления
 
 
 @app.template_filter("money")
@@ -498,9 +592,25 @@ def money(x):
     return f"{(x or 0):,.0f}".replace(",", " ")
 
 
-@app.errorhandler(psycopg2.errors.UniqueViolation)
-def dup(e):
-    flash(T("Такой ник уже занят, выбери другой"), "err")
+# ПР11: ограничение базы не пустило неверные данные — показываем понятный текст по имени ограничения
+DB_RULES = {
+    "viewers_username_format":   NICK_RULE,
+    "streamers_nickname_format": NICK_RULE,
+    "viewers_username_key":      "Такой ник уже занят, выбери другой",
+    "streamers_nickname_key":    "Такой ник уже занят, выбери другой",
+    "viewers_email_uq":          "Эта почта уже привязана к другому аккаунту",
+    "poll_options_text_uq":      "Варианты ответа в опросе не должны повторяться",
+    "donations_amount_check":    "Сумма должна быть больше нуля и не больше 1 000 000",
+    "donations_amount_max":      "Сумма должна быть больше нуля и не больше 1 000 000",
+    "feedback_rating_check":     "Оценка — от 1 до 5",
+}
+
+
+@app.errorhandler(psycopg2.IntegrityError)
+def integrity_error(e):
+    rule = e.diag.constraint_name
+    print("DB RULE:", rule, "|", str(e).splitlines()[0], file=sys.stderr)
+    flash(T(DB_RULES.get(rule, "Данные не сохранены: они не прошли проверку базы")), "err")
     return redirect(request.referrer or url_for("home"))
 
 
@@ -512,7 +622,9 @@ def too_big(e):
 
 @app.errorhandler(psycopg2.Error)
 def db_error(e):
-    flash(T("Ошибка базы данных: ") + str(e).splitlines()[0], "err")
+    # текст ошибки СУБД (имена таблиц, права) пишем в журнал, а пользователю его не показываем
+    print("DB ERROR:", type(e).__name__, "|", str(e).splitlines()[0], file=sys.stderr)
+    flash(T("Ошибка базы данных, попробуй ещё раз"), "err")
     return redirect(request.referrer or url_for("home"))
 
 
@@ -774,8 +886,8 @@ def register():
         if pw != request.form.get("password2", ""):
             flash(T("Пароли не совпадают"), "err")
             return redirect(url_for("register"))
-        if len(name) > 50:
-            flash(T("Ник должен быть от 1 до 50 символов"), "err")
+        if len(name) > 50:  # остальное (длина 3–25, символы) проверяет ограничение в базе
+            flash(T(NICK_RULE), "err")
             return redirect(url_for("register"))
         # ник не должен отличаться от чужого только регистром букв (alikhan и ALIKHAN)
         if q("""SELECT 1 FROM viewers WHERE LOWER(username) = LOWER(%s)
@@ -1301,8 +1413,8 @@ def settings_nick():
     if not a:
         return redirect(url_for("login"))
     name = request.form.get("name", "").strip()
-    if not name or len(name) > 50:
-        flash(T("Ник должен быть от 1 до 50 символов"), "err")
+    if not name or len(name) > 50:  # остальное (длина 3–25, символы) проверяет ограничение в базе
+        flash(T(NICK_RULE), "err")
         return redirect(url_for("settings"))
     if name == a["name"]:
         flash(T("Это и есть твой текущий ник"), "err")
@@ -1979,7 +2091,7 @@ def admin_refresh_stats():
     if not is_admin():
         abort(404)
     # CONCURRENTLY: пока идёт пересчёт, сайт продолжает читать старый результат (нужен уникальный индекс)
-    q("REFRESH MATERIALIZED VIEW CONCURRENTLY mv_category_stats")
+    q("SELECT refresh_category_stats()")  # REFRESH MATERIALIZED VIEW CONCURRENTLY от имени владельца
     flash(T("Статистика категорий обновлена"), "ok")
     return redirect(url_for("admin") + "#cstats")
 

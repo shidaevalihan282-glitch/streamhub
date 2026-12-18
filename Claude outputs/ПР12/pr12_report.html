@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<title>Шидаев_Алихан_18-12-2026</title>
+<style>
+@page { size: A4; margin: 14mm 14mm 16mm; }
+body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.5pt; color: #111; line-height: 1.38; margin: 0; }
+h1 { font-size: 17pt; margin: 0 0 2px; }
+.sub { color: #444; font-size: 9.5pt; margin-bottom: 10px; }
+h2 { font-size: 13pt; color: #1f3a68; margin: 14px 0 6px; border-bottom: 1px solid #d5dbe5; padding-bottom: 2px; }
+table.t { border-collapse: collapse; width: 100%; font-size: 9.5pt; }
+table.t th, table.t td { border: 1px solid #c8ced8; padding: 3px 7px; text-align: left; vertical-align: top; }
+table.t th { background: #eef1f6; }
+table.t td.n { text-align: right; font-family: Consolas, monospace; }
+.code { background: #1e1f22; color: #d6d6d6; border-radius: 5px; font: 8.6pt/1.35 Consolas, monospace; margin: 6px 0; overflow: hidden; break-inside: avoid; }
+.code .hd { background: #2b2d30; color: #9aa0a6; font: 8pt Consolas, monospace; padding: 4px 10px; }
+.code pre { margin: 0; padding: 7px 10px; white-space: pre; }
+.code pre.r { font-size: 7.9pt; }
+.cols { display: flex; gap: 8px; }
+.cols > .code { flex: 1; margin: 0; }
+.k { color: #6fa8ff; } .s { color: #8fd18f; } .c { color: #7f8790; } .h { background: #3a3320; } .ok { color: #8fd18f; }
+.shots { display: flex; gap: 10px; break-inside: avoid; }
+.shots > div { flex: 1; }
+img { width: 100%; border: 1px solid #c8ced8; border-radius: 4px; }
+.cap { font-size: 8.8pt; color: #555; margin: 2px 0 8px; }
+.avoid { break-inside: avoid; }
+.why { break-inside: avoid; background: #f3f6fb; border-left: 3px solid #1f3a68; padding: 4px 9px; margin: 6px 0 4px; }
+p { margin: 5px 0; }
+code { font-family: Consolas, monospace; font-size: 9pt; }
+</style></head><body>
+
+<h1>ПМ01: Практическая работа №12. Резервное копирование и восстановление</h1>
+<div class="sub">Шидаев Алихан, группа ПО2506 · Проект StreamHub — стриминговая платформа (PostgreSQL, Flask), сайт streamonetaphub.com</div>
+
+<h2>1. Что изменилось в проекте</h2>
+<table class="t">
+<tr><th>Изменение после отчёта №11</th><th style="width:70px">Статус</th></tr>
+<tr><td>На сервере есть резервная копия базы <b>streaming_platform</b> в формате custom (<code>pg_dump -Fc</code>), имя файла с датой. Папка копий <code>/var/backups/streamhub</code> доступна только пользователю postgres: в копии лежат данные пользователей.</td><td>готово</td></tr>
+<tr><td>Копия восстановлена в новую базу <b>streaming_platform_restore</b>: число строк в главных таблицах и сумма донатов совпадают с рабочей базой.</td><td>готово</td></tr>
+<tr><td>К восстановленной базе подключён бэкенд проекта (временная копия сайта от той же роли streamhub_app): страница канала показывает те же данные, что и настоящий сайт.</td><td>готово</td></tr>
+<tr><td>Копия делается сама каждый день: строка в <code>/etc/cron.d/streamhub-backup</code>, хранятся последние 14 дней, итог каждого запуска пишется в журнал. На сервер для этого установлен cron.</td><td>готово</td></tr>
+</table>
+<p>Все команды выполнены на сервере streamonetaphub.com (Ubuntu, PostgreSQL 18.7) от root; команды PostgreSQL идут от системного пользователя postgres, который входит в СУБД без пароля (peer). Скрипт: <code>pr12_backup.sh</code>, запрос для сравнения баз: <code>pr12_counts.sql</code>. Сами файлы копий в git не попадают (<code>*.dump</code> в .gitignore).</p>
+
+<div class="avoid"><h2>2. Пункт 1. Резервная копия базы и её содержимое</h2>
+<div class="code"><div class="hd">pr12_backup.sh · копия: формат custom (-Fc), имя файла с датой и временем</div><pre><span class="c"># папка копий: доступ только у postgres</span>
+<span class="k">install</span> -d -o postgres -g postgres -m 700 /var/backups/streamhub
+FILE=/var/backups/streamhub/streaming_platform_<span class="h">$(date +%F_%H%M)</span>.dump
+sudo -u postgres <span class="h"><span class="k">pg_dump -Fc -f</span> "$FILE" streaming_platform</span>
+ls -lh "$FILE"
+sudo -u postgres <span class="h"><span class="k">pg_restore -l</span> "$FILE"</span> | grep -E <span class="s">" (TABLE|MATERIALIZED VIEW|VIEW) "</span></pre>
+<div class="hd">РЕЗУЛЬТАТ · файл копии и заголовок оглавления (pg_restore -l)</div><pre class="r">-rw-r--r-- 1 postgres postgres <span class="h">73K</span> Dec 18 10:36
+           /var/backups/streamhub/<span class="h">streaming_platform_2026-12-18_1036.dump</span>
+
+; Archive created at 2026-12-18 10:36:17 UTC
+;     dbname: streaming_platform
+;     TOC Entries: 218
+;     Compression: gzip
+;     Format: CUSTOM
+;     Dumped from database version: 18.7 (Ubuntu 18.7-0ubuntu0.26.04.1)</pre></div></div>
+<div class="cols avoid">
+<div class="code"><div class="hd">pg_restore -l · таблицы и представления (владелец streamhub)</div><pre class="r">246; 1259 16711 TABLE public ban_appeals
+221; 1259 16386 TABLE public categories
+235; 1259 16569 TABLE public chat_bans
+252; 1259 16808 <span class="h">TABLE public chat_messages</span>
+253; 1259 16832 TABLE public chat_messages_2026_11
+254; 1259 16852 TABLE public chat_messages_2026_12
+255; 1259 16872 TABLE public chat_messages_2027_01
+224; 1259 16401 <span class="h">TABLE public donations</span>
+248; 1259 16739 TABLE public feedback
+226; 1259 16411 TABLE public follows
+234; 1259 16550 TABLE public moderators
+237; 1259 16589 TABLE public notifications
+241; 1259 16629 TABLE public poll_options
+242; 1259 16643 TABLE public poll_votes
+239; 1259 16611 TABLE public polls
+244; 1259 16686 TABLE public reports
+227; 1259 16417 <span class="h">TABLE public streamers</span>
+229; 1259 16426 <span class="h">TABLE public streams</span>
+231; 1259 16436 <span class="h">TABLE public viewers</span>
+233; 1259 16536 TABLE public watchers
+251; 1259 16773 MATERIALIZED VIEW public
+                mv_category_stats
+250; 1259 16769 VIEW public v_channel_settings
+249; 1259 16764 VIEW public v_donation_feed</pre></div>
+<div class="code"><div class="hd">pg_restore -l · что ещё есть в копии (выборка)</div><pre class="r">3427; 0 0 TABLE ATTACH public chat_messages_2026_11
+3428; 0 0 TABLE ATTACH public chat_messages_2026_12
+3429; 0 0 TABLE ATTACH public chat_messages_2027_01
+3743; 0 16401 TABLE DATA public donations
+3746; 0 16417 TABLE DATA public streamers
+3748; 0 16426 TABLE DATA public streams
+3750; 0 16436 TABLE DATA public viewers
+3768; 0 16773 MATERIALIZED VIEW DATA public
+                 mv_category_stats
+3792; 0 0 ACL public TABLE donations
+3821; 0 0 ACL public TABLE viewers
+3822; 0 0 ACL public TABLE v_donation_feed
+
+<span class="c">TABLE        — структура таблицы
+TABLE ATTACH — часть таблицы чата (ПР10)
+TABLE DATA   — строки таблицы
+ACL          — права ролей (ПР9, ПР11)
+кроме этого в копии ограничения, индексы,
+внешние ключи и функции — всего 213 записей</span></pre></div>
+</div>
+<p class="why"><b>Что сделано и зачем:</b> вся база проекта (20 таблиц, части чата, представления, ограничения, права ролей и сами данные) сохранена в один сжатый файл 73 КБ с датой в имени. Если сервер сломается или кто-то по ошибке удалит данные, сайт можно будет поднять из этого файла, а дата в имени сразу говорит, на какой момент данные.</p>
+
+<div class="avoid"><h2>3. Пункт 2. База восстановлена из копии в новую базу</h2>
+<div class="code"><div class="hd">pr12_backup.sh · новая база и восстановление в неё</div><pre><span class="c"># владелец новой базы тот же, что у рабочей</span>
+sudo -u postgres <span class="h"><span class="k">createdb</span> -O streamhub streaming_platform_restore</span>
+sudo -u postgres <span class="h"><span class="k">pg_restore -d</span> streaming_platform_restore "$FILE"</span>
+<span class="k">for</span> db <span class="k">in</span> streaming_platform streaming_platform_restore; <span class="k">do</span>
+    <span class="c"># одинаковый запрос в обеих базах</span>
+    sudo -u postgres psql -X -d "$db" -f pr12_counts.sql
+<span class="k">done</span></pre></div>
+<div class="code"><div class="hd">pr12_counts.sql · SELECT COUNT(*) по главным таблицам (фрагмент) и контрольная сумма донатов</div><pre><span class="k">SELECT</span> current_database() <span class="k">AS</span> db, t.tbl <span class="k">AS</span> "table", t.rows
+<span class="k">FROM</span> (<span class="k">SELECT</span> 1 <span class="k">AS</span> n, <span class="s">'viewers'</span> <span class="k">AS</span> tbl, <span class="k">COUNT</span>(*) <span class="k">AS</span> rows <span class="k">FROM</span> viewers
+      <span class="k">UNION ALL SELECT</span> 2, <span class="s">'streamers'</span>, <span class="k">COUNT</span>(*) <span class="k">FROM</span> streamers
+      <span class="k">UNION ALL</span> ...                                 <span class="c">-- всего 11 таблиц</span>
+      <span class="k">UNION ALL SELECT</span> 11, <span class="s">'feedback'</span>, <span class="k">COUNT</span>(*) <span class="k">FROM</span> feedback) t
+<span class="k">ORDER BY</span> t.n;
+<span class="k">SELECT</span> current_database() <span class="k">AS</span> db, <span class="k">COUNT</span>(*) <span class="k">AS</span> donations, <span class="k">SUM</span>(amount) <span class="k">AS</span> total,
+       <span class="k">MAX</span>(created_at)::timestamp(0) <span class="k">AS</span> last_donation <span class="k">FROM</span> donations;</pre></div></div>
+<div class="avoid">
+<table class="t">
+<tr><th>Таблица</th><th style="width:22%">streaming_platform<br>(рабочая)</th><th style="width:22%">streaming_platform_restore<br>(из копии)</th><th style="width:12%">Совпадает</th></tr>
+<tr><td>viewers</td><td class="n">6</td><td class="n">6</td><td class="ok">да</td></tr>
+<tr><td>streamers</td><td class="n">6</td><td class="n">6</td><td class="ok">да</td></tr>
+<tr><td>categories</td><td class="n">20</td><td class="n">20</td><td class="ok">да</td></tr>
+<tr><td>streams</td><td class="n">10</td><td class="n">10</td><td class="ok">да</td></tr>
+<tr><td>donations</td><td class="n">2</td><td class="n">2</td><td class="ok">да</td></tr>
+<tr><td>follows</td><td class="n">2</td><td class="n">2</td><td class="ok">да</td></tr>
+<tr><td>chat_messages</td><td class="n">2</td><td class="n">2</td><td class="ok">да</td></tr>
+<tr><td>notifications</td><td class="n">6</td><td class="n">6</td><td class="ok">да</td></tr>
+<tr><td>polls / reports / feedback</td><td class="n">0 / 0 / 0</td><td class="n">0 / 0 / 0</td><td class="ok">да</td></tr>
+<tr><td><b>донаты: число / сумма / последний</b></td><td class="n">2 / 200000.00 /<br>2026-12-04 18:37:38</td><td class="n">2 / 200000.00 /<br>2026-12-04 18:37:38</td><td class="ok">да</td></tr>
+</table>
+<p class="cap">Результат pr12_counts.sql в обеих базах сразу после восстановления (вывод psql сведён в одну таблицу). Размер базы: рабочая 18 MB, восстановленная 8.9 MB — данные те же, но в новой базе нет «мёртвых» версий строк, которые копятся в рабочей от UPDATE и DELETE.</p></div>
+<p class="why"><b>Что сделано и зачем:</b> копия проверена восстановлением: из файла поднялась отдельная база, и в ней столько же строк в каждой главной таблице и та же сумма донатов до копейки, что и в рабочей. Только так можно быть уверенным, что копия годится, а не просто существует; рабочая база при этом не менялась.</p>
+
+<div class="avoid"><h2>4. Пункт 3. План копирования</h2>
+<div class="code"><div class="hd">/etc/cron.d/streamhub-backup · строка crontab с pg_dump (в crontab знак % записывается как \%)</div><pre class="r">SHELL=/bin/bash
+<span class="h">30 3 * * * postgres</span> { <span class="k">pg_dump -Fc -f</span>
+    /var/backups/streamhub/streaming_platform_<span class="h">$(date +\%F)</span>.dump streaming_platform
+    &amp;&amp; <span class="k">find</span> /var/backups/streamhub -name <span class="s">'streaming_platform_*.dump'</span> <span class="h">-mtime +14 -delete</span>
+    &amp;&amp; echo "$(date '+\%F \%T') OK"; } &gt;&gt; /var/log/streamhub-backup.log 2&gt;&amp;1
+<span class="c"># в файле это одна строка; здесь перенесена для печати</span></pre>
+<div class="hd">проверка: та же команда вручную от postgres, как её запустит cron · РЕЗУЛЬТАТ</div><pre class="r">$ systemctl is-active cron
+active
+$ cat /var/log/streamhub-backup.log
+<span class="ok">2026-12-18 10:38:00 OK</span>
+$ ls -lh /var/backups/streamhub/
+-rw-r--r-- 1 postgres postgres 73K Dec 18 10:38 streaming_platform_2026-12-18.dump        <span class="c">← по расписанию</span>
+-rw-r--r-- 1 postgres postgres 73K Dec 18 10:36 streaming_platform_2026-12-18_1036.dump   <span class="c">← пункт 1</span>
+$ ls -ld /var/backups/streamhub
+drwx------ 2 postgres postgres 4096 Dec 18 10:38 /var/backups/streamhub</pre></div></div>
+<table class="t avoid">
+<tr><th style="width:20%">Вопрос</th><th>План для StreamHub</th></tr>
+<tr><td>Как часто</td><td>Каждый день в 03:30 UTC (08:30 по Астане) — в это время на сайте меньше всего зрителей. Копия базы в 18 MB делается за секунду и не мешает сайту. Перед каждой выкладкой нового кода с миграциями — дополнительная ручная копия (пункт 1).</td></tr>
+<tr><td>Где хранить</td><td>На сервере в <code>/var/backups/streamhub</code> (доступ только у postgres) — для быстрого восстановления после ошибки. Раз в неделю копия забирается на второй компьютер (scp на ПК разработчика или другой сервер): копия, лежащая только на том же сервере, пропадёт вместе с ним.</td></tr>
+<tr><td>Сколько копий</td><td>На сервере — последние 14 ежедневных копий (старше 14 дней удаляет та же строка crontab), этого хватает, чтобы откатиться на любой день за две недели. Вне сервера — 8 недельных копий (два месяца). Одна копия весит 73 КБ, так что место не ограничивает.</td></tr>
+<tr><td>Проверка</td><td>Раз в месяц последняя копия восстанавливается в streaming_platform_restore и сравнивается запросом pr12_counts.sql, как в пункте 2.</td></tr>
+</table>
+<p class="why"><b>Что сделано и зачем:</b> копия теперь делается сама каждую ночь, старые копии удаляются сами, а результат каждого запуска виден в журнале. Даже если что-то сломается, потеряются данные не больше чем за сутки, а не всё, что накопилось с запуска сайта.</p>
+
+<h2>5. Восстановленная база в работе: бэкенд и интерфейс</h2>
+<p>Бэкенд — Flask (app.py) с драйвером psycopg2, параметры подключения берутся из переменных окружения. Для проверки на сервере запущена временная копия сайта (тот же код из /opt/streamhub, та же роль <b>streamhub_app</b>), которой отличается только имя базы: <b>streaming_platform_restore</b>. Она слушала только 127.0.0.1:8001 (снаружи её не видно), страница открыта через SSH-туннель, после проверки копия сайта выключена.</p>
+<div class="avoid">
+<div class="code"><div class="hd">app.py · подключение к PostgreSQL</div><pre class="r">DB = <span class="k">dict</span>(host=os.environ.get(<span class="s">"DB_HOST"</span>, <span class="s">"localhost"</span>),
+          port=<span class="k">int</span>(os.environ.get(<span class="s">"DB_PORT"</span>, 5432)),
+          dbname=os.environ.get(<span class="s">"DB_NAME"</span>, <span class="s">"streaming_platform"</span>),
+          user=os.environ.get(<span class="s">"DB_USER"</span>, <span class="s">"postgres"</span>),
+          password=os.environ.get(<span class="s">"DB_PASSWORD"</span>, <span class="s">""</span>))
+<span class="c"># пароль только из окружения, в коде его нет</span></pre></div>
+<div class="code"><div class="hd">настройки окружения (пароли скрыты)</div><pre class="r"><span class="c"># /etc/streamhub.env — настройки сайта</span>
+DB_HOST=127.0.0.1
+DB_NAME=streaming_platform
+DB_USER=streamhub_app
+DB_PASSWORD=********
+<span class="c"># второй файл для копии сайта: меняет только базу</span>
+<span class="h">DB_NAME=streaming_platform_restore</span></pre></div>
+</div>
+<div class="code"><div class="hd">запуск копии сайта на восстановленной базе и проверка подключения</div><pre class="r">systemd-run --unit=pr12-tmpsite -p User=www-data -p WorkingDirectory=/opt/streamhub \
+    -p RuntimeMaxSec=1200 \
+    -p EnvironmentFile=/etc/streamhub.env -p EnvironmentFile=/root/pr12_restore.env \
+    /opt/streamhub/venv/bin/gunicorn -w 1 --threads 4 <span class="h">-b 127.0.0.1:8001</span> app:app
+<span class="k">SELECT</span> usename, <span class="k">COUNT</span>(*) <span class="k">FROM</span> pg_stat_activity
+<span class="k">WHERE</span> datname = <span class="s">'streaming_platform_restore'</span> <span class="k">GROUP BY</span> usename;
+ postgres x1, <span class="h">streamhub_app x1</span>                       <span class="c">← сайт подключён к восстановленной базе</span>
+curl http://127.0.0.1:8001/u/alikhan/about  →  <span class="ok">200</span></pre></div>
+<div class="shots">
+<div><img src="img/ui_prod.jpg"><div class="cap"><b>До копирования:</b> настоящий сайт streamonetaphub.com, рабочая база streaming_platform (вход выполнен, поэтому вверху «Студия»).</div></div>
+<div><img src="img/ui_restore.jpg"><div class="cap"><b>Из копии:</b> копия сайта на восстановленной базе streaming_platform_restore (127.0.0.1:8001, без входа).</div></div>
+</div>
+<p>Канал alikhan → «О канале» в обоих случаях: 2 подписчика, 41 просмотр, 9 эфиров, первый эфир 25.11.2026, аватар и обложка, в блоке «Кто больше всех поддержал» — «1. некита — 100 000 ₸». Данные совпадают; отличается только шапка, потому что на настоящем сайте выполнен вход.</p>
+
+<div class="avoid"><h2>6. Итог</h2>
+<p>У базы проекта есть резервная копия с датой в имени, и она проверена восстановлением: новая база совпадает с рабочей по числу строк и сумме донатов, а сайт на ней показывает те же данные. Копия делается сама каждую ночь и хранится 14 дней. <b>Следующий шаг:</b> настроить еженедельное копирование файлов копий со сервера на второй компьютер, чтобы копия пережила поломку самого сервера.</p></div>
+</body></html>
